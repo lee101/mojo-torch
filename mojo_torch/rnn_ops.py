@@ -77,8 +77,8 @@ class ExportRNN(nn.Module):
             h0 = x.new_zeros(self.num_layers * ndir, B, H)
         elif not batched:
             h0 = h0.unsqueeze(1)
-        if c0 is None:
-            c0 = x.new_zeros(self.num_layers * ndir, B, H)
+        if c0 is None:  # GRU: c0 is an unused placeholder, reuse h0
+            c0 = h0 if self.kind == GRU else x.new_zeros(self.num_layers * ndir, B, H)
         elif not batched:
             c0 = c0.unsqueeze(1)
         hns, cns = [], []

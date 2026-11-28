@@ -277,6 +277,10 @@ def export(
                      "embedded": w.embed} for w in L.weights],
         "torch_version": torch.__version__,
     }
+    from .weights import write_inputs
+
+    write_inputs(out_dir / "example_inputs.bin",
+                 [x.detach().cpu().to(torch.float32).numpy() for x in example_inputs])
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     (out_dir / "README.md").write_text(_readme(name, manifest))
     return ExportResult(out_dir, name, manifest)
