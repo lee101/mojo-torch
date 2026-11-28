@@ -202,18 +202,19 @@ Measured on an Apple M4 (macOS, Mojo 1.2.0, PyTorch 2.15, `benchmarks/bench.py
 (2-layer GRU + bidirectional GRU), LSTM `[50, 1, 20]` (2 layers),
 attention `[1, 32, 64]` (MHA block + causal SDPA head).
 
-**Caveat:** the machine was heavily shared while these were measured (load
-average in the hundreds from iOS simulators), so absolute numbers are noisy;
-both runtimes were measured back to back under the same conditions.
+Both runtimes were measured back to back. The machine is shared (other
+workloads were running), so treat the absolute numbers as indicative: an
+earlier run under much heavier load gave 2-3x slower absolute times with
+the same ranking.
 
 | model | params | op code (lines) | Mojo median (min) | PyTorch 1 thread | PyTorch 4 threads | speed-up vs best PyTorch median | max abs err |
 |---|---|---|---|---|---|---|---|
-| mlp | 26,122 | 461 | 0.010 (0.006) ms | 0.032 (0.027) ms | 0.033 (0.028) ms | 3.2x | 7.5e-08 |
-| conv1d_kws | 36,236 | 931 | 0.235 (0.194) ms | 0.609 (0.446) ms | 3.398 (1.671) ms | 2.6x | 0.0e+00 |
-| conv2d | 8,010 | 728 | 0.058 (0.042) ms | 0.146 (0.107) ms | 0.389 (0.302) ms | 2.5x | 1.5e-08 |
-| gru | 72,400 | 415 | 0.596 (0.534) ms | 5.047 (3.566) ms | 5.577 (3.573) ms | 8.5x | 1.2e-07 |
-| lstm | 32,452 | 406 | 0.176 (0.122) ms | 1.736 (0.926) ms | 1.705 (0.930) ms | 9.7x | 6.0e-08 |
-| attention | 62,464 | 645 | 0.306 (0.194) ms | 0.312 (0.179) ms | 0.862 (0.248) ms | 1.0x | 4.8e-07 |
+| mlp | 26,122 | 461 | 0.005 (0.004) ms | 0.018 (0.017) ms | 0.016 (0.015) ms | 3.2x | 7.5e-08 |
+| conv1d_kws | 36,236 | 931 | 0.118 (0.103) ms | 0.214 (0.208) ms | 1.117 (0.851) ms | 1.8x | 0.0e+00 |
+| conv2d | 8,010 | 728 | 0.031 (0.027) ms | 0.061 (0.052) ms | 0.124 (0.113) ms | 2.0x | 1.5e-08 |
+| gru | 72,400 | 415 | 0.249 (0.239) ms | 1.743 (1.654) ms | 1.724 (1.649) ms | 6.9x | 1.2e-07 |
+| lstm | 32,452 | 406 | 0.069 (0.064) ms | 0.482 (0.465) ms | 0.477 (0.466) ms | 6.9x | 6.0e-08 |
+| attention | 62,464 | 645 | 0.105 (0.102) ms | 0.101 (0.091) ms | 0.163 (0.122) ms | 1.0x | 4.8e-07 |
 
 "op code" is the number of lines in the generated `ops/` directory (the
 operator library plus runtime is ~1,900 lines of Mojo; each model gets only the blocks it uses).
@@ -231,7 +232,8 @@ already good, while mojo-torch materialises every transpose/reshape.
 
 `python -m mojo_torch.autotune bench_out/<model> --iters 300` (each candidate is
 a full `mojo build -O3` + benchmark of the real model; stage 1 sweeps the
-multi-row tile with `MV_NV=8`, stage 2 sweeps the single-row tile):
+multi-row tile with `MV_NV=8`, stage 2 sweeps the single-row tile). These
+sweeps ran during the heavier-load period, hence the higher absolute times:
 
 | model | default (MR=4, NV=2, MV=8) median | best found | best median |
 |---|---|---|---|
@@ -246,6 +248,13 @@ GEMMs got their own tile parameter. The tuner writes the winner to
 `tuning.mojo` (kept on re-export) and the full sweep to `autotune.json`.
 
 
+
+## Used by
+
+[audio2face-mojo](https://github.com/lee101/audio2face-mojo): a 0.28M-parameter
+audio-to-ARKit-blendshape network (conv1d + GRU) exported with a dynamic time
+axis plus a 40 ms streaming step; Mojo output matches PyTorch to 9e-7 and the
+autotuned net runs ~1000x faster than real time on one M4 core.
 
 ## Limitations
 
