@@ -1,0 +1,83 @@
+{
+  "meta": {
+    "machine": "arm64",
+    "platform": "macOS-27.0.1-arm64-arm-64bit",
+    "torch": "2.15.0",
+    "torch_threads_default": 4,
+    "iters": 300
+  },
+  "rows": [
+    {
+      "model": "mlp",
+      "params": 26122,
+      "op_lines": 461,
+      "max_abs_err": 7.450580596923828e-08,
+      "mojo_median_ms": 0.01,
+      "mojo_min_ms": 0.006,
+      "torch1_median_ms": 0.032292,
+      "torch1_min_ms": 0.027042,
+      "torchN_median_ms": 0.032541,
+      "torchN_min_ms": 0.02825
+    },
+    {
+      "model": "conv1d_kws",
+      "params": 36236,
+      "op_lines": 931,
+      "max_abs_err": 0.0,
+      "mojo_median_ms": 0.235,
+      "mojo_min_ms": 0.194,
+      "torch1_median_ms": 0.6090005000000001,
+      "torch1_min_ms": 0.445958,
+      "torchN_median_ms": 3.3981250000000003,
+      "torchN_min_ms": 1.671
+    },
+    {
+      "model": "conv2d",
+      "params": 8010,
+      "op_lines": 728,
+      "max_abs_err": 1.4901161193847656e-08,
+      "mojo_median_ms": 0.058,
+      "mojo_min_ms": 0.042,
+      "torch1_median_ms": 0.14624949999999998,
+      "torch1_min_ms": 0.107459,
+      "torchN_median_ms": 0.389375,
+      "torchN_min_ms": 0.302041
+    },
+    {
+      "model": "gru",
+      "params": 72400,
+      "op_lines": 415,
+      "max_abs_err": 1.1920928955078125e-07,
+      "mojo_median_ms": 0.596,
+      "mojo_min_ms": 0.534,
+      "torch1_median_ms": 5.046646,
+      "torch1_min_ms": 3.565667,
+      "torchN_median_ms": 5.577187500000001,
+      "torchN_min_ms": 3.573083
+    },
+    {
+      "model": "lstm",
+      "params": 32452,
+      "op_lines": 406,
+      "max_abs_err": 5.960464477539063e-08,
+      "mojo_median_ms": 0.176,
+      "mojo_min_ms": 0.122,
+      "torch1_median_ms": 1.7358954999999998,
+      "torch1_min_ms": 0.925875,
+      "torchN_median_ms": 1.705146,
+      "torchN_min_ms": 0.9305
+    },
+    {
+      "model": "attention",
+      "params": 62464,
+      "op_lines": 645,
+      "max_abs_err": 4.76837158203125e-07,
+      "mojo_median_ms": 0.306,
+      "mojo_min_ms": 0.194,
+      "torch1_median_ms": 0.311646,
+      "torch1_min_ms": 0.1795,
+      "torchN_median_ms": 0.8621875,
+      "torchN_min_ms": 0.248333
+    }
+  ]
+}
