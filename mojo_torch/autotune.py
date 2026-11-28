@@ -1,8 +1,9 @@
 """Autotune the GEMM micro-tile for a generated project.
 
 The GEMM kernel in ``ops/linear.mojo`` is parameterised at compile time by
-``MM_MR`` (rows of A per register tile) and ``MM_NV`` (SIMD vectors of C
-columns per tile), read from ``tuning.mojo``. This script writes each
+``MM_MR`` (rows of A per register tile), ``MM_NV`` (SIMD vectors of C
+columns per tile) and ``MV_NV`` (vectors per tile for single-row GEMMs such as
+batch-1 RNN steps), read from ``tuning.mojo``. This script writes each
 candidate into ``tuning.mojo``, builds the project's CLI with Mojo, times the
 real model on its example inputs (``example_inputs.bin`` written by the
 exporter) and keeps the fastest variant.
@@ -20,15 +21,17 @@ from pathlib import Path
 
 from .runtime import build
 
-DEFAULT_CANDIDATES = [(1, 4), (2, 2), (2, 4), (4, 1), (4, 2), (4, 4), (6, 2), (8, 1), (8, 2)]
+DEFAULT_CANDIDATES = [(2, 2), (2, 4), (4, 1), (4, 2), (4, 4), (6, 2), (8, 1), (8, 2)]
+MV_CANDIDATES = [2, 4, 8]
 
 
-def write_tuning(out_dir: Path, mr: int, nv: int, note: str = "") -> None:
+def write_tuning(out_dir: Path, mr: int, nv: int, note: str = "", mv: int = 8) -> None:
     (Path(out_dir) / "tuning.mojo").write_text(
         "# Kernel tuning parameters (written by mojo_torch.autotune).\n"
         + (f"# {note}\n" if note else "")
         + f"comptime MM_MR = {mr}  # rows of A per GEMM micro-tile\n"
         + f"comptime MM_NV = {nv}  # SIMD vectors of B/C columns per GEMM micro-tile\n"
+        + f"comptime MV_NV = {mv}  # SIMD vectors per tile for single-row (mat-vec) GEMMs\n"
     )
 
 
@@ -44,23 +47,34 @@ def _bench(exe: Path, out_dir: Path, iters: int) -> dict:
 
 
 def autotune(out_dir, candidates=DEFAULT_CANDIDATES, iters: int = 200, name: str = "model",
-             metric: str = "median_ms", verbose: bool = True) -> dict:
+             metric: str = "median_ms", verbose: bool = True, mv_candidates=MV_CANDIDATES) -> dict:
     out_dir = Path(out_dir).resolve()
     if not (out_dir / "example_inputs.bin").exists():
         raise FileNotFoundError("example_inputs.bin missing (re-export with mojo_torch.export)")
     results = []
-    for mr, nv in candidates:
-        write_tuning(out_dir, mr, nv)
+
+    def trial(mr, nv, mv):
+        write_tuning(out_dir, mr, nv, mv=mv)
         t0 = time.time()
-        exe = build(out_dir, f".autotune_{mr}x{nv}")
+        exe = build(out_dir, f".autotune_{mr}x{nv}x{mv}")
         res = _bench(exe, out_dir, iters)
         exe.unlink(missing_ok=True)
-        res.update({"MM_MR": mr, "MM_NV": nv, "build_s": round(time.time() - t0, 1)})
+        res.update({"MM_MR": mr, "MM_NV": nv, "MV_NV": mv, "build_s": round(time.time() - t0, 1)})
         results.append(res)
         if verbose:
-            print(f"MR={mr} NV={nv}: median {res['median_ms']:.4f} ms  min {res['min_ms']:.4f} ms", flush=True)
+            print(f"MR={mr} NV={nv} MV_NV={mv}: median {res['median_ms']:.4f} ms  min {res['min_ms']:.4f} ms",
+                  flush=True)
+        return res
+
+    # stage 1: the multi-row tile; stage 2: the single-row (mat-vec) tile
+    for mr, nv in candidates:
+        trial(mr, nv, 8)
+    b1 = min(results, key=lambda r: r[metric])
+    for mv in mv_candidates:
+        if mv != 8:
+            trial(b1["MM_MR"], b1["MM_NV"], mv)
     best = min(results, key=lambda r: r[metric])
-    write_tuning(out_dir, best["MM_MR"], best["MM_NV"],
+    write_tuning(out_dir, best["MM_MR"], best["MM_NV"], mv=best["MV_NV"],
                  note=f"autotuned: {metric} {best[metric]:.4f} ms over {len(results)} candidates")
     build(out_dir, name)
     report = {"best": best, "metric": metric, "iters": iters, "results": results}

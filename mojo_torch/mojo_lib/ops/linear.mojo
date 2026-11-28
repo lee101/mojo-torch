@@ -1,7 +1,7 @@
 # Linear algebra: GEMM micro-kernel, linear, mm, addmm, bmm, matmul.
 from std.sys import simd_width_of
 from tensor import Tensor, FPtr, shp
-from tuning import MM_MR, MM_NV
+from tuning import MM_MR, MM_NV, MV_NV
 
 comptime F32 = DType.float32
 comptime SW = simd_width_of[F32]()
@@ -106,6 +106,10 @@ def _mm_rows[
     while j + NB <= N:
         _mm_tile[MR, NV](a, lda, b, ldb, c, ldc, i0, j, K, bias, bias_mode)
         j += NB
+    comptime if NV > 2:
+        while j + 2 * SW <= N:
+            _mm_tile[MR, 2](a, lda, b, ldb, c, ldc, i0, j, K, bias, bias_mode)
+            j += 2 * SW
     while j + SW <= N:
         _mm_tile[MR, 1](a, lda, b, ldb, c, ldc, i0, j, K, bias, bias_mode)
         j += SW
@@ -116,7 +120,7 @@ def _mm_rows[
 
 
 def gemm_into_t[
-    MR: Int, NV: Int
+    MR: Int, NV: Int, NV1: Int
 ](
     a: FPtr,
     lda: Int,
@@ -135,7 +139,9 @@ def gemm_into_t[
         _mm_rows[MR, NV](a, lda, b, ldb, c, ldc, i, N, K, bias, bias_mode)
         i += MR
     while i < M:
-        _mm_rows[1, NV](a, lda, b, ldb, c, ldc, i, N, K, bias, bias_mode)
+        # single rows (M == 1 mat-vec, or the M % MR tail) use a wider tile so
+        # enough independent FMA chains are in flight to hide FMA latency
+        _mm_rows[1, NV1](a, lda, b, ldb, c, ldc, i, N, K, bias, bias_mode)
         i += 1
 
 
@@ -153,7 +159,7 @@ def gemm_into(
     bias_mode: Int,
 ):
     """C[M,N] = A[M,K] @ B[K,N] (+ bias), all row-major with leading dims."""
-    gemm_into_t[MM_MR, MM_NV](a, lda, b, ldb, c, ldc, M, N, K, bias, bias_mode)
+    gemm_into_t[MM_MR, MM_NV, MV_NV](a, lda, b, ldb, c, ldc, M, N, K, bias, bias_mode)
 
 
 # @op linear deps=gemm
