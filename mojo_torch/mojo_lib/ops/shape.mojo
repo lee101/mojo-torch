@@ -187,3 +187,58 @@ def constant_pad(x: Tensor, pads: List[Int], value: Float32) -> Tensor:
             idx[k] = 0
             k -= 1
     return y^
+
+
+# @op one_hot
+def one_hot(idx: Tensor, num_classes: Int) -> Tensor:
+    """Convert integer indices (stored as float32) to one-hot [*, num_classes]."""
+    var oshape = idx.shape.copy()
+    oshape.append(num_classes)
+    var y = Tensor.zeros(oshape)
+    for i in range(idx.numel):
+        var k = Int(idx.data[unsafe_offset=i])
+        if k >= 0 and k < num_classes:
+            y.data[unsafe_offset=i * num_classes + k] = 1.0
+    return y^
+
+
+# @op repeat
+def repeat(x: Tensor, repeats: List[Int]) -> Tensor:
+    """PyTorch Tensor.repeat semantics: tile `x` along each dimension."""
+    var r = len(repeats)
+    var rx = x.rank()
+    if r == 0:
+        return x.copy()
+    var pad = r - rx
+    var xshape = List[Int](length=r, fill=1)
+    var xst = List[Int](length=r, fill=0)
+    var oshape = List[Int](length=r, fill=1)
+    for i in range(r):
+        var xd = x.shape[i - pad] if i >= pad else 1
+        xshape[i] = xd
+        xst[i] = x.strides[i - pad] if i >= pad else 0
+        oshape[i] = xd * repeats[i]
+    var y = Tensor(oshape)
+    if y.numel == 0:
+        return y^
+    var inner_x = xshape[r - 1]
+    var inner_rep = repeats[r - 1]
+    var inner_out = oshape[r - 1]
+    var outer = y.numel // inner_out
+    var idx = List[Int](length=max(r - 1, 1), fill=0)
+    for o in range(outer):
+        var src = 0
+        for d in range(r - 1):
+            src += (idx[d] % xshape[d]) * xst[d]
+        var yp = y.data.unsafe_offset(o * inner_out)
+        var xp = x.data.unsafe_offset(src)
+        for rep in range(inner_rep):
+            unsafe_memcpy(dest=yp.unsafe_offset(rep * inner_x), src=xp, count=inner_x)
+        var k = r - 2
+        while k >= 0:
+            idx[k] += 1
+            if idx[k] < oshape[k]:
+                break
+            idx[k] = 0
+            k -= 1
+    return y^

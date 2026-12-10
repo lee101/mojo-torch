@@ -1,9 +1,13 @@
 .venv/
 __pycache__/
+*.py[cod]
 *.egg-info/
 .pytest_cache/
 build/
+dist/
 out/
 *.bin
 !tests/data/*.bin
+*.so
+*.dylib
 bench_out/

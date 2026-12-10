@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mojo-torch"
-version = "0.1.0"
-description = "Export small PyTorch models to tiny, self-contained Mojo inference projects"
+version = "0.2.0"
+description = "Export small PyTorch models to tiny, self-contained Mojo inference and AOT training projects"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
@@ -18,7 +18,7 @@ test = ["pytest"]
 packages = ["mojo_torch"]
 
 [tool.setuptools.package-data]
-mojo_torch = ["mojo_lib/*.mojo", "mojo_lib/ops/*.mojo"]
+mojo_torch = ["mojo_lib/*.mojo", "mojo_lib/ops/*.mojo", "mojo_lib/train/*.mojo"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

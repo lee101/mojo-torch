@@ -611,6 +611,68 @@ HANDLERS[aten.rsqrt.default] = _um("UM_RSQRT")
 HANDLERS[aten.abs.default] = _um("UM_ABS")
 HANDLERS[aten.reciprocal.default] = _um("UM_RECIP")
 HANDLERS[aten.square.default] = _um("UM_SQUARE")
+HANDLERS[aten.sin.default] = _um("UM_SIN")
+HANDLERS[aten.cos.default] = _um("UM_COS")
+
+
+def _cmp_handler(code: str):
+    def h(L, n):
+        a, b = n.args[0], n.args[1]
+        L.use("compare")
+        if isinstance(b, Node):
+            return L.assign(f"cmp_tensor[{code}]({L.tensor(a)}, {L.tensor(b)})")
+        return L.assign(f"cmp_scalar[{code}]({L.tensor(a)}, {flit(b)})")
+
+    return h
+
+
+HANDLERS[aten.lt.Scalar] = HANDLERS[aten.lt.Tensor] = _cmp_handler("CMP_LT")
+HANDLERS[aten.le.Scalar] = HANDLERS[aten.le.Tensor] = _cmp_handler("CMP_LE")
+HANDLERS[aten.gt.Scalar] = HANDLERS[aten.gt.Tensor] = _cmp_handler("CMP_GT")
+HANDLERS[aten.ge.Scalar] = HANDLERS[aten.ge.Tensor] = _cmp_handler("CMP_GE")
+HANDLERS[aten.eq.Scalar] = HANDLERS[aten.eq.Tensor] = _cmp_handler("CMP_EQ")
+HANDLERS[aten.ne.Scalar] = HANDLERS[aten.ne.Tensor] = _cmp_handler("CMP_NE")
+
+
+@op(aten.bitwise_not.default, aten.logical_not.default)
+def _logical_not(L, n):
+    L.use("logical_not")
+    return L.assign(f"logical_not({L.tensor(n.args[0])})")
+
+
+@op(aten.bitwise_and.Tensor, aten.logical_and.default)
+def _logical_and(L, n):
+    L.use("logical_bin")
+    return L.assign(f"logical_and({L.tensor(n.args[0])}, {L.tensor(n.args[1])})")
+
+
+@op(aten.bitwise_or.Tensor, aten.logical_or.default)
+def _logical_or(L, n):
+    L.use("logical_bin")
+    return L.assign(f"logical_or({L.tensor(n.args[0])}, {L.tensor(n.args[1])})")
+
+
+@op(aten.where.self, aten.where.ScalarOther, aten.where.ScalarSelf, aten.where.Scalar)
+def _where(L, n):
+    cond, x, y = n.args[:3]
+    L.use("where_op")
+    X = L.tensor(x) if isinstance(x, Node) else L.assign(f"Tensor.full(shp(), {flit(x)})")
+    Y = L.tensor(y) if isinstance(y, Node) else L.assign(f"Tensor.full(shp(), {flit(y)})")
+    return L.assign(f"where_op({L.tensor(cond)}, {X}, {Y})")
+
+
+@op(aten.masked_fill.Scalar)
+def _masked_fill_scalar(L, n):
+    x, mask, val = n.args[:3]
+    L.use("masked_fill")
+    return L.assign(f"masked_fill_scalar({L.tensor(x)}, {L.tensor(mask)}, {flit(val)})")
+
+
+@op(aten.masked_fill.Tensor)
+def _masked_fill_tensor(L, n):
+    x, mask, val = n.args[:3]
+    L.use("masked_fill")
+    return L.assign(f"masked_fill_tensor({L.tensor(x)}, {L.tensor(mask)}, {L.tensor(val)})")
 
 
 # ============================================================= reductions
@@ -619,8 +681,10 @@ def _reduce(fn):
         x = n.args[0]
         dims = arg(n, 1, "dim")
         keep = arg(n, 2, "keepdim", False)
-        if dims is None or n.target in (aten.mean.default, aten.sum.default):
+        if n.target in (aten.mean.default, aten.sum.default):
             dims, keep = [], False
+        elif dims is None:
+            dims = []
         if isinstance(dims, int):
             dims = [dims]
         L.use("reduce")
@@ -633,6 +697,70 @@ HANDLERS[aten.mean.dim] = HANDLERS[aten.mean.default] = _reduce("mean_dims")
 HANDLERS[aten.sum.dim_IntList] = HANDLERS[aten.sum.default] = _reduce("sum_dims")
 HANDLERS[aten.amax.default] = _reduce("amax_dims")
 HANDLERS[aten.amin.default] = _reduce("amin_dims")
+
+
+@op(aten.var.dim, aten.var.correction, aten.var.default)
+def _var(L, n):
+    x = n.args[0]
+    if n.target == aten.var.default:
+        dims = []
+        unbiased = arg(n, 1, "unbiased", True)
+        corr = 1.0 if unbiased else 0.0
+        keep = False
+    elif n.target == aten.var.dim:
+        dims = arg(n, 1, "dim")
+        unbiased = arg(n, 2, "unbiased", True)
+        keep = arg(n, 3, "keepdim", False)
+        corr = 1.0 if unbiased else 0.0
+    else:  # aten.var.correction
+        dims = arg(n, 1, "dim")
+        corr = n.kwargs.get("correction", arg(n, 2, "correction", 1))
+        if corr is None:
+            corr = 1.0
+        keep = n.kwargs.get("keepdim", arg(n, 3, "keepdim", False))
+    if dims is None:
+        dims = []
+    elif isinstance(dims, int):
+        dims = [dims]
+    L.use("var_dims")
+    return L.assign(f"var_dims({L.tensor(x)}, {L.list_lit(dims)}, {flit(float(corr))}, {blit(bool(keep))})")
+
+
+@op(aten.std.dim, aten.std.correction, aten.std.default)
+def _std(L, n):
+    x = n.args[0]
+    if n.target == aten.std.default:
+        dims = []
+        corr = 1.0 if arg(n, 1, "unbiased", True) else 0.0
+        keep = False
+    elif n.target == aten.std.dim:
+        dims = arg(n, 1, "dim")
+        corr = 1.0 if arg(n, 2, "unbiased", True) else 0.0
+        keep = arg(n, 3, "keepdim", False)
+    else:
+        dims = arg(n, 1, "dim")
+        corr = n.kwargs.get("correction", arg(n, 2, "correction", 1))
+        if corr is None:
+            corr = 1.0
+        keep = n.kwargs.get("keepdim", arg(n, 3, "keepdim", False))
+    if dims is None:
+        dims = []
+    elif isinstance(dims, int):
+        dims = [dims]
+    L.use("var_dims", "unary_math")
+    v = L.assign(f"var_dims({L.tensor(x)}, {L.list_lit(dims)}, {flit(float(corr))}, {blit(bool(keep))})")
+    return L.assign(f"unary_math[UM_SQRT]({v})")
+
+
+@op(aten.argmax.default)
+def _argmax(L, n):
+    x = n.args[0]
+    dim = arg(n, 1, "dim", None)
+    keep = arg(n, 2, "keepdim", False)
+    L.use("argmax")
+    if dim is None:
+        return L.assign(f"argmax_all({L.tensor(x)})")
+    return L.assign(f"argmax_dim({L.tensor(x)}, {dim}, {blit(bool(keep))})")
 
 
 @op(aten.max.dim)
@@ -794,6 +922,22 @@ def _expand_h(L, n):
     return L.assign(f"expand({L.tensor(n.args[0])}, {L.shape_lit(n.args[1])})")
 
 
+@op(aten.repeat.default)
+def _repeat(L, n):
+    L.use("repeat")
+    return L.assign(f"repeat({L.tensor(n.args[0])}, {L.list_lit(n.args[1])})")
+
+
+@op(aten.one_hot.default)
+def _one_hot(L, n):
+    x = n.args[0]
+    nc = arg(n, 1, "num_classes", -1)
+    if not isinstance(nc, int) or nc <= 0:
+        nc = L.meta_shape(n)[-1]
+    L.use("one_hot")
+    return L.assign(f"one_hot({L.tensor(x)}, {L.int_expr(nc)})")
+
+
 @op(aten.constant_pad_nd.default)
 def _pad(L, n):
     x, pad = n.args[0], n.args[1]
@@ -911,6 +1055,187 @@ def _lstm(L, n):
     return _rnn(L, n, "lstm")
 
 
+# ================================================================= einsum
+def _prod_expr(L: Lowerer, dims: list) -> str:
+    if not dims:
+        return "1"
+    if all(isinstance(d, int) for d in dims):
+        p = 1
+        for d in dims:
+            p *= int(d)
+        return str(p)
+    parts = [L.int_expr(d) for d in dims]
+    return parts[0] if len(parts) == 1 else "(" + " * ".join(parts) + ")"
+
+
+def _parse_einsum(eq: str, ranks: list[int]) -> tuple[list[list[str]], list[str]]:
+    eq = eq.replace(" ", "")
+    if "->" in eq:
+        lhs, rhs = eq.split("->", 1)
+        explicit = True
+    else:
+        lhs, rhs = eq, ""
+        explicit = False
+    raw_ins = lhs.split(",")
+    if len(raw_ins) != len(ranks):
+        raise UnsupportedOp(f"einsum operand count mismatch: {eq!r} vs {len(ranks)} tensors")
+    ell_nd = 0
+    for s, rk in zip(raw_ins, ranks):
+        if "..." in s:
+            ell_nd = max(ell_nd, rk - (len(s) - 3))
+    ell_labels = [f"__e{k}" for k in range(ell_nd)]
+
+    def expand_sub(s: str, rk: int | None) -> list[str]:
+        if "..." not in s:
+            return list(s)
+        pre, post = s.split("...", 1)
+        n_here = ell_nd if rk is None else (rk - len(pre) - len(post))
+        if n_here < 0:
+            raise UnsupportedOp(f"einsum subscript {s!r} exceeds tensor rank {rk}")
+        # Right-align ellipsis labels for NumPy/PyTorch batch broadcasting.
+        return list(pre) + ell_labels[ell_nd - n_here :] + list(post)
+
+    in_subs = [expand_sub(s, rk) for s, rk in zip(raw_ins, ranks)]
+    if explicit:
+        out_sub = expand_sub(rhs, None)
+    else:
+        counts: dict[str, int] = {}
+        for sub in in_subs:
+            for c in sub:
+                counts[c] = counts.get(c, 0) + 1
+        non_ell = sorted(c for c, cnt in counts.items() if cnt == 1 and c not in ell_labels)
+        out_sub = list(ell_labels) + non_ell
+    return in_subs, out_sub
+
+
+@op(aten.einsum.default)
+def _einsum(L: Lowerer, n: Node):
+    eq = n.args[0]
+    tensors = list(n.args[1])
+    if len(tensors) not in (1, 2):
+        raise UnsupportedOp(f"einsum supports 1 or 2 operands, got {len(tensors)} ({eq!r})")
+    ranks = [L.meta_rank(t) for t in tensors]
+    in_subs, out_sub = _parse_einsum(eq, ranks)
+
+    if len(tensors) == 1:
+        sub0 = in_subs[0]
+        if len(set(sub0)) != len(sub0):
+            raise UnsupportedOp(f"einsum diagonal/trace not supported: {eq!r}")
+        cur = L.tensor(tensors[0])
+        red_dims = [i for i, c in enumerate(sub0) if c not in out_sub]
+        if red_dims:
+            L.use("reduce")
+            cur = L.assign(f"sum_dims({cur}, {L.list_lit(red_dims)}, False)")
+            sub0 = [c for c in sub0 if c in out_sub]
+        if sub0 != out_sub:
+            perm = [sub0.index(c) for c in out_sub]
+            L.use("permute")
+            cur = L.assign(f"permute({cur}, {L.list_lit(perm)})")
+        return cur
+
+    sub_a, sub_b = in_subs[0], in_subs[1]
+    if len(set(sub_a)) != len(sub_a) or len(set(sub_b)) != len(sub_b):
+        raise UnsupportedOp(f"einsum repeated axis within single operand not supported: {eq!r}")
+
+    A, B = L.tensor(tensors[0]), L.tensor(tensors[1])
+    sa, sb = list(L.meta_shape(tensors[0])), list(L.meta_shape(tensors[1]))
+    a_owned, b_owned = False, False
+
+    # Reduce axes exclusive to one operand that do not appear in the output.
+    red_a = [i for i, c in enumerate(sub_a) if c not in sub_b and c not in out_sub]
+    if red_a:
+        L.use("reduce")
+        A = L.assign(f"sum_dims({A}, {L.list_lit(red_a)}, False)")
+        sub_a = [c for i, c in enumerate(sub_a) if i not in red_a]
+        sa = [d for i, d in enumerate(sa) if i not in red_a]
+        a_owned = True
+    red_b = [i for i, c in enumerate(sub_b) if c not in sub_a and c not in out_sub]
+    if red_b:
+        L.use("reduce")
+        B = L.assign(f"sum_dims({B}, {L.list_lit(red_b)}, False)")
+        sub_b = [c for i, c in enumerate(sub_b) if i not in red_b]
+        sb = [d for i, d in enumerate(sb) if i not in red_b]
+        b_owned = True
+
+    set_a, set_b, set_out = set(sub_a), set(sub_b), set(out_sub)
+    batch = [c for c in sub_a if c in set_b and c in set_out]
+    contract = [c for c in sub_a if c in set_b and c not in set_out]
+    free_a = [c for c in sub_a if c not in set_b]
+    free_b = [c for c in sub_b if c not in set_a]
+
+    if set_out != set(batch) | set(free_a) | set(free_b):
+        raise UnsupportedOp(f"invalid einsum output axes in {eq!r}")
+
+    dim_a = {c: d for c, d in zip(sub_a, sa)}
+    dim_b = {c: d for c, d in zip(sub_b, sb)}
+
+    order_a = batch + free_a + contract
+    order_b = batch + contract + free_b
+    if sub_a != order_a:
+        L.use("permute")
+        A = L.assign(f"permute({A}, {L.list_lit([sub_a.index(c) for c in order_a])})")
+        a_owned = True
+    if sub_b != order_b:
+        L.use("permute")
+        B = L.assign(f"permute({B}, {L.list_lit([sub_b.index(c) for c in order_b])})")
+        b_owned = True
+
+    # Broadcast any size-1 batch or contracted dims across operands.
+    shared_dim: dict[str, Any] = {}
+    for c in batch + contract:
+        da, db = dim_a[c], dim_b[c]
+        shared_dim[c] = db if (isinstance(da, int) and da == 1) else da
+
+    target_a_dims = [shared_dim[c] for c in batch] + [dim_a[c] for c in free_a] + [shared_dim[c] for c in contract]
+    cur_a_dims = [dim_a[c] for c in order_a]
+    if cur_a_dims != target_a_dims:
+        L.use("expand")
+        A = L.assign(f"expand({A}, {L.shape_lit(target_a_dims)})")
+        a_owned = True
+
+    target_b_dims = [shared_dim[c] for c in batch] + [shared_dim[c] for c in contract] + [dim_b[c] for c in free_b]
+    cur_b_dims = [dim_b[c] for c in order_b]
+    if cur_b_dims != target_b_dims:
+        L.use("expand")
+        B = L.assign(f"expand({B}, {L.shape_lit(target_b_dims)})")
+        b_owned = True
+
+    fa_expr = _prod_expr(L, [dim_a[c] for c in free_a])
+    fb_expr = _prod_expr(L, [dim_b[c] for c in free_b])
+    k_expr = _prod_expr(L, [shared_dim[c] for c in contract])
+
+    same_input = (A == B)
+
+    def _rshp(var: str, owned: bool, shape_code: str) -> str:
+        if owned:
+            return L.assign(f"{var}^.reshaped({shape_code})")
+        if same_input:
+            L.use("reshape")
+            return L.assign(f"reshape({var}, {shape_code})")
+        return _reshape_to(L, var, shape_code)
+
+    if not batch:
+        A2 = _rshp(A, a_owned, f"shp({fa_expr}, {k_expr})")
+        B2 = _rshp(B, b_owned, f"shp({k_expr}, {fb_expr})")
+        L.use("mm")
+        Y = L.assign(f"mm({A2}, {B2})")
+    else:
+        b_expr = _prod_expr(L, [shared_dim[c] for c in batch])
+        A3 = _rshp(A, a_owned, f"shp({b_expr}, {fa_expr}, {k_expr})")
+        B3 = _rshp(B, b_owned, f"shp({b_expr}, {k_expr}, {fb_expr})")
+        L.use("bmm")
+        Y = L.assign(f"bmm({A3}, {B3})")
+
+    cur_order = batch + free_a + free_b
+    cur_dims = [shared_dim[c] for c in batch] + [dim_a[c] for c in free_a] + [dim_b[c] for c in free_b]
+    Y = L.assign(f"{Y}^.reshaped({L.shape_lit(cur_dims)})")
+    if cur_order != out_sub:
+        perm = [cur_order.index(c) for c in out_sub]
+        L.use("permute")
+        Y = L.assign(f"permute({Y}, {L.list_lit(perm)})")
+    return Y
+
+
 # =============================================================== attention
 @op(aten.scaled_dot_product_attention.default)
 def _sdpa(L, n):
@@ -919,8 +1244,6 @@ def _sdpa(L, n):
     dropout = arg(n, 4, "dropout_p", 0.0)
     causal = arg(n, 5, "is_causal", False)
     scale = n.kwargs.get("scale", arg(n, 6, "scale"))
-    if mask is not None:
-        raise UnsupportedOp("sdpa with attn_mask (use is_causal)")
     if dropout:
         raise UnsupportedOp("sdpa dropout")
     if n.kwargs.get("enable_gqa", False):
@@ -929,7 +1252,20 @@ def _sdpa(L, n):
     if scale is None:
         scale = 1.0 / math.sqrt(E)
     L.use("sdpa")
-    return L.assign(f"sdpa({L.tensor(q)}, {L.tensor(k)}, {L.tensor(v)}, {flit(scale)}, {blit(bool(causal))})")
+    if mask is None:
+        return L.assign(f"sdpa({L.tensor(q)}, {L.tensor(k)}, {L.tensor(v)}, {flit(scale)}, {blit(bool(causal))})")
+    mask_val = mask.meta.get("val") if isinstance(mask, Node) else None
+    is_bool = mask_val is not None and mask_val.dtype == torch.bool
+    if is_bool:
+        if L.is_const(mask):
+            M = L.derived_weight(mask, "_attn", lambda t: torch.where(t.bool(), 0.0, float("-inf")))
+        else:
+            M = L.assign(f"bool_to_attn_mask({L.tensor(mask)})")
+    else:
+        M = L.tensor(mask)
+    return L.assign(
+        f"sdpa_masked({L.tensor(q)}, {L.tensor(k)}, {L.tensor(v)}, {M}, {flit(scale)}, {blit(bool(causal))})"
+    )
 
 
 # ================================================================ pooling
@@ -1015,10 +1351,15 @@ def _full(L, n):
     return L.assign(f"Tensor.full({L.shape_lit(L.meta_shape(n))}, {flit(v)})")
 
 
+@op(aten.scalar_tensor.default)
+def _scalar_tensor(L, n):
+    return L.assign(f"Tensor.full(shp(), {flit(n.args[0])})")
+
+
 CREATION_OPS = {
     aten.zeros.default, aten.ones.default, aten.full.default, aten.new_zeros.default,
     aten.new_ones.default, aten.new_full.default, aten.zeros_like.default,
-    aten.ones_like.default, aten.full_like.default,
+    aten.ones_like.default, aten.full_like.default, aten.scalar_tensor.default,
 }
 
 

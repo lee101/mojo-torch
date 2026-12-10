@@ -58,6 +58,11 @@ def layer_norm(
                 yp[unsafe_offset=j] = (xp[unsafe_offset=j] - mean) * rstd * w.get(j) + b.get(j)
                 j += 1
         else:
+            var mv = SIMD[F32, SW](mean)
+            var rv = SIMD[F32, SW](rstd)
+            while j + SW <= D:
+                yp.unsafe_store(j, (xp.unsafe_load[width=SW](j) - mv) * rv)
+                j += SW
             while j < D:
                 yp[unsafe_offset=j] = (xp[unsafe_offset=j] - mean) * rstd
                 j += 1
@@ -71,15 +76,37 @@ def rms_norm(x: Tensor, D: Int, w: Tensor, has_weight: Bool, eps: Float32) -> Te
     for r in range(rows):
         var xp = x.data.unsafe_offset(r * D)
         var yp = y.data.unsafe_offset(r * D)
-        var s: Float32 = 0
-        for j in range(D):
-            s += xp[unsafe_offset=j] * xp[unsafe_offset=j]
+        var sv = SIMD[F32, SW](0)
+        var j = 0
+        while j + SW <= D:
+            var v = xp.unsafe_load[width=SW](j)
+            sv = v.fma(v, sv)
+            j += SW
+        var s = sv.reduce_add()
+        while j < D:
+            var v = xp[unsafe_offset=j]
+            s += v * v
+            j += 1
         var rr = 1.0 / sqrt(s / Float32(D) + eps)
-        for j in range(D):
-            var v = xp[unsafe_offset=j] * rr
-            if has_weight:
-                v *= w.get(j)
-            yp[unsafe_offset=j] = v
+        var rrv = SIMD[F32, SW](rr)
+        j = 0
+        if has_weight:
+            while j + SW <= D:
+                yp.unsafe_store(
+                    j,
+                    xp.unsafe_load[width=SW](j) * rrv * w.data.unsafe_load[width=SW](j),
+                )
+                j += SW
+            while j < D:
+                yp[unsafe_offset=j] = xp[unsafe_offset=j] * rr * w.get(j)
+                j += 1
+        else:
+            while j + SW <= D:
+                yp.unsafe_store(j, xp.unsafe_load[width=SW](j) * rrv)
+                j += SW
+            while j < D:
+                yp[unsafe_offset=j] = xp[unsafe_offset=j] * rr
+                j += 1
     return y^
 
 

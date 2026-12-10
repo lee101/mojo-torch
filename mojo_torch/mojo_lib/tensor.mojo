@@ -54,6 +54,7 @@ struct Tensor(Movable):
     var shape: List[Int]
     var strides: List[Int]
     var numel: Int
+    var owned: Bool
 
     def __init__(out self, shape: List[Int]):
         self.numel = numel_of(shape)
@@ -62,14 +63,33 @@ struct Tensor(Movable):
         self.data = unsafe_alloc[Float32](
             self.numel if self.numel > 0 else 1, alignment=64
         )
+        self.owned = True
+
+    def __init__(out self, *, unsafe_data: FPtr, shape: List[Int], owned: Bool):
+        self.numel = numel_of(shape)
+        self.shape = shape.copy()
+        self.strides = contiguous_strides(shape)
+        self.data = unsafe_data
+        self.owned = owned
 
     def __deinit__(deinit self):
-        self.data.unsafe_free()
+        if self.owned:
+            self.data.unsafe_free()
+
+    @staticmethod
+    def view_external(addr: Int, shape: List[Int]) -> Tensor:
+        """Zero-copy non-owning view over a caller-owned contiguous float32 buffer."""
+        return Tensor(
+            unsafe_data=FPtr(unsafe_from_address=addr),
+            shape=shape,
+            owned=False,
+        )
 
     @staticmethod
     def zeros(shape: List[Int]) -> Tensor:
         var t = Tensor(shape)
-        unsafe_memset_zero(t.data, t.numel)
+        if t.numel > 0:
+            unsafe_memset_zero(t.data, t.numel)
         return t^
 
     @staticmethod
@@ -81,11 +101,12 @@ struct Tensor(Movable):
 
     def copy(self) -> Tensor:
         var t = Tensor(self.shape)
-        unsafe_memcpy(dest=t.data, src=self.data, count=self.numel)
+        if self.numel > 0:
+            unsafe_memcpy(dest=t.data, src=self.data, count=self.numel)
         return t^
 
     def reshaped(var self, shape: List[Int]) -> Tensor:
-        """Reinterpret the (contiguous) buffer with a new shape; no copy."""
+        """Reinterpret the (contiguous) buffer with a new shape; no copy, preserves ownership."""
         self.shape = infer_shape(shape, self.numel)
         self.strides = contiguous_strides(self.shape)
         return self^
