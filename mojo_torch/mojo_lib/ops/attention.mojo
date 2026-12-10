@@ -51,7 +51,7 @@ def sdpa(q: Tensor, k: Tensor, v: Tensor, scale: Float32, is_causal: Bool) -> Te
                 row[unsafe_offset=j] = val
                 if val > m:
                     m = val
-            if m == Float32.MIN:
+            if m <= Float32.MIN * Float32(0.5):
                 for j in range(S):
                     row[unsafe_offset=j] = 0.0
             else:
@@ -149,7 +149,7 @@ def sdpa_masked(
                 row[unsafe_offset=j] = val
                 if val > m:
                     m = val
-            if m == Float32.MIN:
+            if m <= Float32.MIN * Float32(0.5):
                 for j in range(S):
                     row[unsafe_offset=j] = 0.0
             else:

@@ -36,6 +36,8 @@ class ExportResult:
     def build(self, **kw) -> Path:
         from .runtime import build
 
+        if "target_cpu" not in kw and self.manifest.get("target_cpu"):
+            kw["target_cpu"] = self.manifest["target_cpu"]
         return build(self.out_dir, self.name, **kw)
 
     def load(self, lib_path: str | Path | None = None, weights_path: str | Path | None = None,
@@ -140,6 +142,7 @@ def export(
     embed_max_numel: int = 0,
     strict: bool = False,
     emit_shared_lib: bool = False,
+    target_cpu: str | None = None,
 ) -> ExportResult:
     """Export `model` to a self-contained Mojo project in `out_dir`.
 
@@ -322,6 +325,13 @@ def export(
             m.append(f"            if p_{idx_w} == 0:")
             m.append(f'                raise Error("weight {idx_w} null pointer")')
             m.append(f"            unsafe_memcpy(dest=self.{w.name}.data, src=FPtr(unsafe_from_address=p_{idx_w}), count=self.{w.name}.numel)")
+    if emit_shared_lib:
+        m.append("")
+        m.append("    def __init__(out self, *, clone_from: Model):")
+        if not L.weights:
+            m.append("        self._dummy = 0")
+        for w in L.weights:
+            m.append(f"        self.{w.name} = clone_from.{w.name}.copy()")
     m.append("")
     m.append(f"    def forward(self, {', '.join(a + ': Tensor' for a in in_args)}) -> List[Tensor]:")
     for ln in body:
@@ -350,6 +360,7 @@ def export(
         "weights": [{"field": w.name, "source": w.source, "shape": list(w.tensor.shape),
                      "embedded": w.embed} for w in L.weights],
         "emit_shared_lib": bool(emit_shared_lib),
+        "target_cpu": target_cpu,
         "torch_version": torch.__version__,
     }
     from .weights import write_inputs
@@ -624,6 +635,19 @@ def mt_destroy(handle: Int) abi("C") -> Int32:
     var ptr = ModelPtr(unsafe_from_address=handle)
     _ = ptr.unsafe_take_pointee()
     ptr.unsafe_free()
+    return 0
+
+
+@export("mt_clone")
+def mt_clone(handle: Int, handle_out_addr: Int) abi("C") -> Int32:
+    if handle == 0 or handle_out_addr == 0:
+        return -1
+    var src = ModelPtr(unsafe_from_address=handle)
+    var cloned = Model(clone_from=src[])
+    var ptr = unsafe_alloc[Model](1)
+    ptr.unsafe_write(cloned^)
+    var hout = I64Ptr(unsafe_from_address=handle_out_addr)
+    hout[unsafe_offset=0] = Int64(Int(ptr))
     return 0
 
 

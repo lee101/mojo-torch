@@ -21,6 +21,32 @@ print(res.bench(torch.randn(1, 40, 100)))   # {'mean_ms': ..., 'median_ms': ...,
 
 Tested with Mojo 1.2.0 and PyTorch 2.15 on Apple Silicon (M4, macOS) and Intel Broadwell AVX2 (`x86-64-v3`, Linux).
 
+## What's new in v0.3.0
+
+* **Native Mojo multi-epoch training engine (`mt_train_epochs` / `TrainableMojoModel.train_epochs`)**:
+  executes an entire multi-epoch mini-batch training loop inside ONE C-ABI call
+  with zero Python round-trips. Supports deterministic per-epoch Fisher-Yates
+  shuffling via SplitMix64 (`seed >= 0`, or zero-copy sequential when `seed < 0`),
+  exact PyTorch `CosineAnnealingLR` scheduling (`lr_min >= 0`), optional per-row
+  sample/recency weights (`row_weights`), global L2 gradient clipping, proximal
+  anchor regularization (`ttt_prox`), and returns per-epoch mean losses.
+* **Multi-head cross-sectional trading loss (`LOSS_TRADING_V3 = 6`, `"trading_v3"`)**:
+  single-pass fused Mojo forward+backward kernel for 4-horizon weighted CS-MAE +
+  4-horizon masked cross-sectional Pearson IC + non-crossing Pinball quantiles
+  (`q10`/`q90` via softplus) + 2-channel stop-hazard BCE, matching PyTorch to
+  `< 3e-8` (with full `mask` and `row_weights` support across all 7 losses).
+* **Full multi-block architecture parity & O(1)-field codegen**:
+  added exact backward VJPs for `amax`/`amin`/`max.dim`/`min.dim`, Float64
+  dot-product accumulation in `sdpa_bwd` and `softmax_bwd`, non-float cast
+  stop-grad, custom-`beta` `softplus`, `target_cpu` passthrough on `export()` /
+  `export_trainable()`, and O(1)-field `List[Tensor]` storage in generated
+  `TrainableModel` / `ForwardCache` with `@inline(.never)` (>3.5x faster
+  compilation on 50+ parameter multi-block nets like `CrossAssetMoSE1hNet`).
+* **Zero-cross-talk multi-handle cloning (`mt_clone`, `clone_handle()`, `from_dir()`)**:
+  instantiate independent `TrainableMojoModel` / `SharedLibModel` handles from
+  the same compiled `.so` in microseconds with zero disk I/O and zero shared
+  mutable state—allowing GIL-free parallel training across threads or processes.
+
 ## What's new in v0.2.0
 
 * **In-process zero-copy C-ABI shared libraries** (`emit_shared_lib=True`, `res.load()` -> `SharedLibModel`):
@@ -76,18 +102,28 @@ B = torch.export.Dim("B", min=1, max=4096)
 res = mojo_torch.export_trainable(
     model, (x_batch, r_batch), "out/train_mynet", name="train_mynet",
     dynamic_shapes=({0: B}, {0: B}),
+    target_cpu="x86-64-v3",
 )
-res.build(shared_lib=True, main="c_api_train.mojo", target_cpu="x86-64-v3")
+res.build(shared_lib=True, main="c_api_train.mojo")
 
 with res.load_trainable() as m:
-    # 1. Single-call native training step (zero_grad -> forward_train -> loss -> backward -> clip -> AdamW)
+    # 1. Full multi-epoch training in ONE native Mojo call (SplitMix64 shuffle + cosine LR + row weights)
+    ep_losses = m.train_epochs(
+        (x_all, r_all), y_all,
+        mask=mask_all, row_weights=recency_w,
+        batch_size=64, epochs=10, loss="smooth_l1", loss_beta=0.5,
+        optimizer="adamw", lr=1e-3, lr_min=1e-4, weight_decay=1e-2,
+        clip_norm=1.0, seed=42,
+    )
+
+    # 2. Single-call native training step (zero_grad -> forward_train -> loss -> backward -> clip -> AdamW)
     loss = m.train_step(
         (x_batch, r_batch), y_batch,
         loss="smooth_l1", loss_beta=0.5,
         optimizer="adamw", lr=1e-3, wd=1e-2, clip_norm=1.0,
     )
 
-    # 2. Online test-time training (TTT) with proximal anchor 0.5 * ttt_prox * ||w - w_base||^2
+    # 3. Online test-time training (TTT) with proximal anchor 0.5 * ttt_prox * ||w - w_base||^2
     m.snapshot_base()
     ttt_loss = m.ttt_adapt(
         (x_recent, r_recent), y_recent,
@@ -97,7 +133,12 @@ with res.load_trainable() as m:
     preds = m.forward(x_live, r_live)[0]
     m.reset_base()              # exact 0.0 restoration to the base snapshot
 
-    # 3. Custom Python loss gradient (e.g. portfolio Sharpe or custom objective)
+    # 4. Independent parallel handles sharing the compiled .so (zero shared mutable state)
+    worker_a = m.clone_handle()
+    worker_b = m.clone_handle()
+    # ... run worker_a.train_epochs(...) and worker_b.train_epochs(...) concurrently in ThreadPoolExecutor!
+
+    # 5. Custom Python loss gradient (e.g. portfolio Sharpe or custom objective)
     m.zero_grad()
     out = m.forward_train(x_batch, r_batch)[0]
     d_out = compute_custom_loss_grad(out)
@@ -105,24 +146,28 @@ with res.load_trainable() as m:
     m.optim_step(optimizer="adamw", lr=1e-3, wd=1e-2, clip_norm=1.0)
 ```
 
-Additional C-ABI symbols in `c_api_train.mojo`: `mt_has_training`,
+Additional C-ABI symbols in `c_api_train.mojo`: `mt_has_training`, `mt_clone`,
 `mt_forward_train`, `mt_backward_custom`, `mt_get_grads`, `mt_zero_grad`,
 `mt_reset_optim`, `mt_snapshot_base`, `mt_reset_base`, `mt_optim_step`,
-`mt_train_step`, and `mt_ttt_adapt` (executes the entire multi-epoch mini-batch
-loop inside compiled Mojo with zero Python round-trips).
+`mt_train_step`, `mt_ttt_adapt`, and `mt_train_epochs` (executes the entire
+shuffled/cosine multi-epoch mini-batch loop inside compiled Mojo with zero
+Python round-trips).
 
 ### Fused losses, optimizers & backward VJPs
 
-* **6 fused single-pass losses** (`mojo_lib/train/losses.mojo`, optional mask broadcasting):
+* **7 fused single-pass losses** (`mojo_lib/train/losses.mojo`, optional mask & per-row `row_weights` support):
   * `mse` (0): mean squared error
   * `smooth_l1` / `huber` (1): exact PyTorch `F.smooth_l1_loss(beta=loss_beta)`
   * `l1` / `mae` (2): mean absolute error
   * `bce_with_logits` / `bce` (3): numerically stable binary cross-entropy with logits
   * `cross_entropy` / `ce` (4): log-softmax + NLL over the last dimension
   * `cs_mae_ic` / `cs_l1_ic` (5): cross-sectional masked L1 + `beta * (1 - Pearson IC)`
-* **Optimizers & regularizers** (`mojo_lib/train/optim.mojo`):
+  * `trading_v3` / `cs_v3` / `multi_head_quantile_hazard` (6): 4-horizon weighted CS-MAE + 4-horizon masked Pearson IC (`w_ic=loss_beta`) + non-crossing Pinball (`q10`/`q90` via softplus) + 2-channel stop-hazard BCE
+* **Optimizers, schedulers & regularizers** (`mojo_lib/train/optim.mojo`):
   * Exact PyTorch `adamw` (`beta1`, `beta2`, `eps`, decoupled `wd`), `sgd` and
     `sgd_nesterov` (`momentum`, `wd`)
+  * Exact PyTorch `CosineAnnealingLR` (`cosine_lr` when `lr_min >= 0`) and
+    deterministic SplitMix64 Fisher-Yates epoch shuffling (`seed >= 0`)
   * Global L2 gradient norm clipping (`clip_norm`, float64 norm accumulation)
   * Online TTT proximal anchor (`ttt_prox`): adds `ttt_prox * (w - base)` to
     gradients before clipping and `0.5 * ttt_prox * sum((w - base)^2)` to loss
@@ -135,10 +180,11 @@ loop inside compiled Mojo with zero Python round-trips).
   `hardswish`, `clamp`/`hardtanh`/`relu6`), binary ops (`add`, `sub`, `rsub`, `mul`,
   `div`, `pow`, `maximum`, `minimum` with broadcast reduction), scalar & unary math
   (`neg`, `exp`, `log`, `sqrt`, `rsqrt`, `abs`, `reciprocal`, `square`, `sin`, `cos`),
-  `where`, `masked_fill`, reductions (`sum`, `mean`, `var`, `std`), shape/indexing
+  `where`, `masked_fill`, reductions (`sum`, `mean`, `var`, `std`, `amax`, `amin`,
+  `max.dim`, `min.dim`), shape/indexing
   (`view`/`reshape`/`flatten`/`squeeze`/`unsqueeze`, `permute`/`transpose`, `slice`,
   `select`, `narrow`, `cat`, `stack`, `split`/`chunk`, `expand`, `repeat`, `pad`,
-  `embedding`).
+  `embedding`), plus clean stop-grad for `argmax`, `one_hot`, comparisons, masks, and `detach`.
 
 ## What gets generated
 
@@ -246,8 +292,33 @@ The test suite covers:
   `AdamW` and `SGD` (plain & Nesterov) trajectory parity, proximal Online TTT
   + exact `0.0` `reset_base`, custom `backward_custom` (Sharpe loss), sliced
   3D parameter weights + `x86-64-v3` zero-AVX-512 verification, and speed benchmarks.
+* `tests/test_full_trading_net_and_epochs.py`: `LOSS_TRADING_V3` exact forward &
+  backward parity (unmasked, masked, and recency `row_weights`), full multi-block
+  `CrossAssetMoSE1hNet` (1h Conv1d + Graph-Biased Masked SDPA + Einsum + 4-Expert
+  MoSE + Macro FiLM + SwiGLU + Softplus + Hazard) dynamic-batch `x86-64-v3`
+  export (`0` AVX-512), gradient & 10-step cosine+shuffle+row-weighted
+  `mt_train_epochs` parity, concurrent `ThreadPoolExecutor` multi-handle
+  independence (`0.0` cross-talk), and 10-epoch `mt_train_epochs` speed benchmarks.
 
 ## Results
+
+### v0.3.0 — Native Multi-Epoch `mt_train_epochs` & Full `CrossAssetMoSE1hNet` (`x86-64-v3`)
+
+Measured on Intel Xeon E5-2697 v4 (Broadwell, AVX2/FMA, Linux 6.8, Python 3.12.3,
+Mojo 1.2.0, PyTorch 2.15.0, CPU only) via `tests/test_full_trading_net_and_epochs.py`.
+Shared libraries were compiled with `--target-cpu x86-64-v3` and verified by
+`objdump -d` to contain **0 AVX-512 instructions**. Single-call `mt_train_epochs`
+runs 10 shuffled epochs with cosine LR annealing (`lr_init=1e-3 -> lr_min=1e-4`),
+AdamW (`wd=1e-2`), and global L2 grad clip (`1.0`) in native Mojo with zero
+Python loop overhead.
+
+| model | dataset & batch | loss | Mojo 10ep (`mt_train_epochs`) | PyTorch 1T | PyTorch 36T | speedup vs PT 1T | speedup vs PT 36T | grad / weight parity |
+|---|---|---|---:|---:|---:|---:|---:|---|
+| `TradingMoSE` (4-expert) | `N=512, B=64` (80 steps) | `smooth_l1` | **34.41 ms** | 490.54 ms | 6,170.59 ms | **14.3x** | **179.3x** | weight err `8.05e-07` |
+| `CrossAssetMoSE1hNet` (1h Conv1d + Graph SDPA + Einsum + 4-exp MoSE + FiLM + SwiGLU + Softplus + Hazard) | `N=64, K=12, L=12, B=16` (40 steps) | `trading_v3` | **584.49 ms** | 1,475.71 ms | 8,897.61 ms | **2.5x** | **15.2x** | grad err `4.47e-08`, 10-step weight err `2.24e-06` |
+
+* `LOSS_TRADING_V3` exact forward/backward parity vs PyTorch: `loss_err = 0.00e+00`, `grad_err = 2.98e-08` (recency `row_weights`: `loss_err = 5.96e-08`, `grad_err = 9.31e-09`).
+* Concurrent multi-handle training (`clone_handle()` across `ThreadPoolExecutor` sharing one compiled `.so`): **0.0 cross-talk** (bit-exact match to isolated runs, enabling linear multi-core throughput scaling for sweeps and walk-forward ensembles).
 
 ### v0.2.0 — Linux Broadwell AVX2 (`x86-64-v3`, C-ABI Inference, AOT Training & Online TTT)
 

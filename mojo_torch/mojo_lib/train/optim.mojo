@@ -1,15 +1,57 @@
-# Exact PyTorch AdamW, SGD, global L2 gradient clipping, and Online TTT proximal anchor.
+# Exact PyTorch AdamW, SGD, global L2 gradient clipping, Cosine LR, SplitMix64 shuffle, and Online TTT proximal anchor.
 from std.algorithm.functional import vectorize
-from std.math import sqrt
+from std.math import cos, sqrt
 from std.sys import simd_width_of
 from tensor import Tensor, FPtr
 
 comptime F32 = DType.float32
 comptime SW = simd_width_of[F32]()
+comptime PI_F64: Float64 = 3.14159265358979323846
 
 comptime OPT_ADAMW = 0
 comptime OPT_SGD = 1
 comptime OPT_SGD_NESTEROV = 2
+
+
+@inline(.always)
+def cosine_lr(
+    step: Int, total_steps: Int, lr_init: Float32, lr_min: Float32
+) -> Float32:
+    """Cosine annealing LR matching PyTorch CosineAnnealingLR(T_max=total_steps, eta_min=lr_min).
+
+    When `lr_min < 0.0`, returns constant `lr_init`. `step` is 0-indexed.
+    """
+    if lr_min < 0.0:
+        return lr_init
+    var t = max(total_steps, 1)
+    var s = min(max(step, 0), t)
+    var progress = Float64(s) / Float64(t)
+    var factor = 0.5 * (1.0 + cos(PI_F64 * progress))
+    return Float32(
+        Float64(lr_min) + (Float64(lr_init) - Float64(lr_min)) * factor
+    )
+
+
+@inline(.always)
+def splitmix64_next(mut state: UInt64) -> UInt64:
+    """Deterministic SplitMix64 PRNG step (zero global mutable state)."""
+    state += UInt64(0x9E3779B97F4A7C15)
+    var z = state
+    z = (z ^ (z >> 30)) * UInt64(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)) * UInt64(0x94D049BB133111EB)
+    return z ^ (z >> 31)
+
+
+def shuffle_indices(mut perm: List[Int], mut rng_state: UInt64):
+    """In-place deterministic Fisher-Yates shuffle driven by SplitMix64."""
+    var n = len(perm)
+    var i = n - 1
+    while i > 0:
+        var j = Int(splitmix64_next(rng_state) % UInt64(i + 1))
+        var tmp = perm[i]
+        perm[i] = perm[j]
+        perm[j] = tmp
+        i -= 1
 
 
 def add_ttt_prox_grad(

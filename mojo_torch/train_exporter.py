@@ -58,6 +58,9 @@ LOSS_IDS: dict[str, int] = {
     "ce": 4,
     "cs_mae_ic": 5,
     "cs_l1_ic": 5,
+    "trading_v3": 6,
+    "cs_v3": 6,
+    "multi_head_quantile_hazard": 6,
 }
 
 OPT_IDS: dict[str, int] = {
@@ -111,8 +114,6 @@ _NON_DIFF_OPS = {
     "argmax_all",
     "argmax_dim",
     "one_hot",
-    "amax_dims",
-    "amin_dims",
     "zeros",
     "ones",
     "full",
@@ -368,8 +369,18 @@ class _TrainIRBuilder:
         # --- Activations ---
         if t in _ACT_SPEC:
             if t == aten.softplus.default:
-                if arg(n, 1, "beta", 1) != 1 or arg(n, 2, "threshold", 20) != 20:
-                    raise UnsupportedOp("softplus with beta != 1 or threshold != 20")
+                beta_sp = float(arg(n, 1, "beta", 1))
+                thresh_sp = float(arg(n, 2, "threshold", 20))
+                if beta_sp <= 0.0 or thresh_sp != 20.0:
+                    raise UnsupportedOp("softplus with beta <= 0 or threshold != 20")
+                self.use("softplus")
+                xv = self.tensor(n.args[0])
+                if beta_sp != 1.0:
+                    self.use("scalar")
+                    z = self.emit_op("scalar_op", [xv], self.meta_shape(n), {"sc": "SC_MUL", "bsc": "BSC_MUL", "s": beta_sp})
+                    sp = self.emit_op("act", [z], self.meta_shape(n), {"fn": "softplus", "bact": "BACT_SOFTPLUS", "param": 0.0})
+                    return self.emit_op("scalar_op", [sp], self.meta_shape(n), {"sc": "SC_DIV", "bsc": "BSC_DIV", "s": beta_sp})
+                return self.emit_op("act", [xv], self.meta_shape(n), {"fn": "softplus", "bact": "BACT_SOFTPLUS", "param": 0.0})
             blk, fn, bact = _ACT_SPEC[t]
             self.use(blk)
             return self.emit_op("act", [self.tensor(n.args[0])], self.meta_shape(n), {"fn": fn, "bact": bact, "param": 0.0})
@@ -640,7 +651,10 @@ class _TrainIRBuilder:
                 else "amax_dims" if t == aten.amax.default
                 else "amin_dims"
             )
-            return self.emit_op(kind, [self.tensor(x_n)], self.meta_shape(n), {"dims": dims, "keepdim": keep})
+            attrs_r: dict[str, Any] = {"dims": dims, "keepdim": keep}
+            if kind in ("amax_dims", "amin_dims"):
+                attrs_r["first_only"] = False
+            return self.emit_op(kind, [self.tensor(x_n)], self.meta_shape(n), attrs_r)
 
         if t in (aten.var.dim, aten.var.correction, aten.var.default, aten.std.dim, aten.std.correction, aten.std.default):
             is_std = t in (aten.std.dim, aten.std.correction, aten.std.default)
@@ -678,8 +692,36 @@ class _TrainIRBuilder:
 
         if t == aten.max.dim:
             self.use("reduce")
+            dim = int(n.args[1])
             keep = bool(arg(n, 2, "keepdim", False))
-            r = self.emit_op("amax_dims", [self.tensor(n.args[0])], list(n.meta["val"][0].shape), {"dims": [int(n.args[1])], "keepdim": keep}, differentiable=False)
+            xv = self.tensor(n.args[0])
+            r = self.emit_op(
+                "amax_dims",
+                [xv],
+                list(n.meta["val"][0].shape),
+                {"dims": [dim], "keepdim": keep, "first_only": True},
+            )
+            need_idx = any(
+                u.op == "call_function" and u.target is operator.getitem and len(u.args) >= 2 and u.args[1] == 1
+                for u in n.users
+            )
+            if need_idx:
+                self.use("argmax")
+                idx_v = self.emit_op("argmax_dim", [xv], list(n.meta["val"][1].shape), {"dim": dim, "keepdim": keep}, differentiable=False)
+                return [r, idx_v]
+            return [r, None]
+
+        if t == aten.min.dim:
+            self.use("reduce")
+            dim = int(n.args[1])
+            keep = bool(arg(n, 2, "keepdim", False))
+            xv = self.tensor(n.args[0])
+            r = self.emit_op(
+                "amin_dims",
+                [xv],
+                list(n.meta["val"][0].shape),
+                {"dims": [dim], "keepdim": keep, "first_only": True},
+            )
             return [r, None]
 
         # --- Shape ops ---
@@ -732,14 +774,21 @@ class _TrainIRBuilder:
             self.use("permute")
             return self.emit_op("transpose", [xv], self.meta_shape(n), {"d0": 0, "d1": 1})
 
-        if t == aten.detach.default:
+        if t in (aten.detach.default, aten.detach_.default):
             xv = self.tensor(n.args[0])
             return self.emit_op("detach", [xv], self.meta_shape(n), differentiable=False)
 
+        if t in (aten._to_copy.default, aten.to.dtype):
+            xv = self.tensor(n.args[0])
+            dt = self.meta_dtype(n)
+            if not dt.is_floating_point:
+                return self.emit_op("detach", [xv], self.meta_shape(n), dtype=dt, differentiable=False)
+            return xv
+
         if t in (
             aten.clone.default, aten.contiguous.default, aten.alias.default,
-            aten.dropout.default, aten.lift_fresh_copy.default, aten._to_copy.default,
-            aten.to.dtype, aten.feature_dropout.default, aten.alpha_dropout.default,
+            aten.dropout.default, aten.lift_fresh_copy.default,
+            aten.feature_dropout.default, aten.alpha_dropout.default,
         ):
             return self.tensor(n.args[0])
 
@@ -1209,6 +1258,9 @@ def _analyze_backward(ir: _TrainIRBuilder, output_vids: list[int]):
             need_shape(ins[0])
         elif k in ("reduce_sum", "reduce_mean"):
             need_shape(ins[0])
+        elif k in ("amax_dims", "amin_dims"):
+            need_tensor(ins[0])
+            need_tensor(op.out)
         elif k == "var_dims":
             need_tensor(ins[0])
         elif k in ("reshape", "permute", "transpose", "slice_dim", "select", "expand", "repeat", "pad"):
@@ -1263,9 +1315,9 @@ def _emit_forward_op(
     env: dict[int, str],
     out_target: str,  # e.g. "var v5 =" or "var _tmp5 ="
     is_train: bool,
-    ln_set: set[int],
-    rms_set: set[int],
-    sdpa_set: set[int],
+    ln_slot: dict[int, int],
+    rms_slot: dict[int, int],
+    sdpa_slot: dict[int, int],
     lines: list[str],
 ) -> None:
     k = op.kind
@@ -1289,10 +1341,11 @@ def _emit_forward_op(
     elif k == "layer_norm":
         w_e = ins[1] if a["has_affine"] else ins[0]
         b_e = ins[2] if a["has_affine"] else ins[0]
-        if is_train and op.op_id in ln_set:
+        if is_train and op.op_id in ln_slot:
+            idx_ln = ln_slot[op.op_id]
             lines.append(
                 f"{out_target} layer_norm_train_into({ins[0]}, {a['D']}, {w_e}, {b_e}, "
-                f"{blit(a['has_affine'])}, {flit(a['eps'])}, self.cache.ln_mean_{op.op_id}, self.cache.ln_rstd_{op.op_id})"
+                f"{blit(a['has_affine'])}, {flit(a['eps'])}, self.cache.ln_mean[{idx_ln}], self.cache.ln_rstd[{idx_ln}])"
             )
         else:
             lines.append(
@@ -1300,10 +1353,11 @@ def _emit_forward_op(
             )
     elif k == "rms_norm":
         w_e = ins[1] if a["has_weight"] else ins[0]
-        if is_train and op.op_id in rms_set:
+        if is_train and op.op_id in rms_slot:
+            idx_rms = rms_slot[op.op_id]
             lines.append(
                 f"{out_target} rms_norm_train_into({ins[0]}, {a['D']}, {w_e}, "
-                f"{blit(a['has_weight'])}, {flit(a['eps'])}, self.cache.rms_r_{op.op_id})"
+                f"{blit(a['has_weight'])}, {flit(a['eps'])}, self.cache.rms_r[{idx_rms}])"
             )
         else:
             lines.append(f"{out_target} rms_norm({ins[0]}, {a['D']}, {w_e}, {blit(a['has_weight'])}, {flit(a['eps'])})")
@@ -1316,11 +1370,12 @@ def _emit_forward_op(
     elif k == "log_softmax":
         lines.append(f"{out_target} log_softmax({ins[0]}, {a['dim']})")
     elif k == "sdpa":
-        if is_train and op.op_id in sdpa_set:
+        if is_train and op.op_id in sdpa_slot:
+            idx_sd = sdpa_slot[op.op_id]
             m_e = ins[3] if a["has_mask"] else ins[0]
             lines.append(
                 f"{out_target} sdpa_train_into({ins[0]}, {ins[1]}, {ins[2]}, {m_e}, "
-                f"{blit(a['has_mask'])}, {flit(a['scale'])}, {blit(a['is_causal'])}, self.cache.sdpa_p_{op.op_id}, n_workers)"
+                f"{blit(a['has_mask'])}, {flit(a['scale'])}, {blit(a['is_causal'])}, self.cache.sdpa_p[{idx_sd}], n_workers)"
             )
         else:
             if a["has_mask"]:
@@ -1449,10 +1504,13 @@ def _render_trainable_model_mojo(
     sdpa_ops: list[int] = bwd["sdpa_ops"]
     dyn_ints: list[tuple[int, str, str]] = bwd["dyn_ints"]
 
-    cached_tensor_set = set(cached_tensors)
-    cached_shape_set = set(cached_shapes)
-    ln_set, rms_set, sdpa_set = set(ln_ops), set(rms_ops), set(sdpa_ops)
-    dyn_int_map = {(oid, key): f"self.cache.iv_{oid}_{key}" for oid, key, _ in dyn_ints}
+    cached_tensor_slot = {vid: i for i, vid in enumerate(cached_tensors)}
+    cached_shape_slot = {vid: i for i, vid in enumerate(cached_shapes)}
+    ln_slot = {oid: i for i, oid in enumerate(ln_ops)}
+    rms_slot = {oid: i for i, oid in enumerate(rms_ops)}
+    sdpa_slot = {oid: i for i, oid in enumerate(sdpa_ops)}
+    dyn_int_slot = {(oid, key): i for i, (oid, key, _) in enumerate(dyn_ints)}
+    dyn_int_map = {(oid, key): f"self.cache.dyn_ints[{i}]" for (oid, key), i in dyn_int_slot.items()}
 
     m: list[str] = [
         "# Generated by mojo-torch (trainable AOT export). Do not edit by hand.",
@@ -1477,7 +1535,7 @@ def _render_trainable_model_mojo(
     m.append("    unary_math_bwd_into, BUM_NEG, BUM_EXP, BUM_LOG, BUM_SQRT, BUM_RSQRT,")
     m.append("    BUM_ABS, BUM_SQUARE, BUM_RECIP, BUM_SIN, BUM_COS,")
     m.append("    where_bwd, masked_fill_bwd, masked_fill_val_bwd,")
-    m.append("    sum_bwd, mean_bwd, var_dims_bwd,")
+    m.append("    sum_bwd, mean_bwd, var_dims_bwd, amax_bwd, amin_bwd,")
     m.append("    permute_bwd, transpose_bwd, slice_bwd_into, select_bwd_into,")
     m.append("    repeat_bwd, pad_bwd, embedding_bwd_into,")
     m.append("    unsqueeze_shape, squeeze_shape, squeeze_all_shape, flatten_shape, stack_shape, cat_shape,")
@@ -1487,79 +1545,107 @@ def _render_trainable_model_mojo(
     m.append("    add_ttt_prox_grad, grad_norm_sq_f64, scale_tensor_inplace, adamw_step, sgd_step,")
     m.append(")")
     m.append("")
+    m.append("comptime TPtr = Pointer[Tensor, MutUntrackedOrigin]")
+    m.append("")
 
-    # --- ForwardCache struct
+    # --- ForwardCache struct (O(1) fields for fast compilation on large graphs!)
     m.append("struct ForwardCache(Movable):")
-    for vid in cached_tensors:
-        m.append(f"    var t_{vid}: Tensor")
-    for vid in cached_shapes:
-        m.append(f"    var sh_{vid}: List[Int]")
-    for oid in ln_ops:
-        m.append(f"    var ln_mean_{oid}: Tensor")
-        m.append(f"    var ln_rstd_{oid}: Tensor")
-    for oid in rms_ops:
-        m.append(f"    var rms_r_{oid}: Tensor")
-    for oid in sdpa_ops:
-        m.append(f"    var sdpa_p_{oid}: Tensor")
-    for oid, key, _ in dyn_ints:
-        m.append(f"    var iv_{oid}_{key}: Int")
-    for k in range(len(output_vids)):
-        m.append(f"    var out_sh_{k}: List[Int]")
-    if not (cached_tensors or cached_shapes or ln_ops or rms_ops or sdpa_ops or dyn_ints or output_vids):
-        m.append("    var _dummy: Int")
+    m.append("    var tensors: List[Tensor]")
+    m.append("    var shapes: List[List[Int]]")
+    m.append("    var ln_mean: List[Tensor]")
+    m.append("    var ln_rstd: List[Tensor]")
+    m.append("    var rms_r: List[Tensor]")
+    m.append("    var sdpa_p: List[Tensor]")
+    m.append("    var dyn_ints: List[Int]")
+    m.append("    var out_sh: List[List[Int]]")
     m.append("")
     m.append("    def __init__(out self):")
-    for vid in cached_tensors:
-        m.append(f"        self.t_{vid} = Tensor(shp(0))")
-    for vid in cached_shapes:
-        m.append(f"        self.sh_{vid} = List[Int]()")
-    for oid in ln_ops:
-        m.append(f"        self.ln_mean_{oid} = Tensor(shp(0))")
-        m.append(f"        self.ln_rstd_{oid} = Tensor(shp(0))")
-    for oid in rms_ops:
-        m.append(f"        self.rms_r_{oid} = Tensor(shp(0))")
-    for oid in sdpa_ops:
-        m.append(f"        self.sdpa_p_{oid} = Tensor(shp(0))")
-    for oid, key, _ in dyn_ints:
-        m.append(f"        self.iv_{oid}_{key} = 0")
-    for k in range(len(output_vids)):
-        m.append(f"        self.out_sh_{k} = List[Int]()")
-    if not (cached_tensors or cached_shapes or ln_ops or rms_ops or sdpa_ops or dyn_ints or output_vids):
-        m.append("        self._dummy = 0")
+    m.append(f"        self.tensors = List[Tensor](capacity={len(cached_tensors)})")
+    if cached_tensors:
+        m.append(f"        for _ in range({len(cached_tensors)}):")
+        m.append("            self.tensors.append(Tensor(shp(0)))")
+    m.append(f"        self.shapes = List[List[Int]](capacity={len(cached_shapes)})")
+    if cached_shapes:
+        m.append(f"        for _ in range({len(cached_shapes)}):")
+        m.append("            self.shapes.append(List[Int]())")
+    m.append(f"        self.ln_mean = List[Tensor](capacity={len(ln_ops)})")
+    m.append(f"        self.ln_rstd = List[Tensor](capacity={len(ln_ops)})")
+    if ln_ops:
+        m.append(f"        for _ in range({len(ln_ops)}):")
+        m.append("            self.ln_mean.append(Tensor(shp(0)))")
+        m.append("            self.ln_rstd.append(Tensor(shp(0)))")
+    m.append(f"        self.rms_r = List[Tensor](capacity={len(rms_ops)})")
+    if rms_ops:
+        m.append(f"        for _ in range({len(rms_ops)}):")
+        m.append("            self.rms_r.append(Tensor(shp(0)))")
+    m.append(f"        self.sdpa_p = List[Tensor](capacity={len(sdpa_ops)})")
+    if sdpa_ops:
+        m.append(f"        for _ in range({len(sdpa_ops)}):")
+        m.append("            self.sdpa_p.append(Tensor(shp(0)))")
+    m.append(f"        self.dyn_ints = List[Int](length={len(dyn_ints)}, fill=0)")
+    m.append(f"        self.out_sh = List[List[Int]](capacity={len(output_vids)})")
+    if output_vids:
+        m.append(f"        for _ in range({len(output_vids)}):")
+        m.append("            self.out_sh.append(List[Int]())")
     m.append("")
 
-    # --- TrainableModel struct
+    # --- TrainableModel struct (O(1) fields regardless of parameter count!)
     n_p = len(ir.params)
     n_c = len(ir.consts)
     m.append("struct TrainableModel(Movable):")
-    for i, vid in enumerate(ir.params):
-        tv = ir.vals[vid]
-        m.append(f"    var p{i}: Tensor  # {tv.source} {tv.shape}")
-        m.append(f"    var g{i}: Tensor")
-        m.append(f"    var m{i}: Tensor")
-        m.append(f"    var v{i}: Tensor")
-        m.append(f"    var base{i}: Tensor")
-    for i, vid in enumerate(ir.consts):
-        tv = ir.vals[vid]
-        m.append(f"    var c{i}: Tensor  # const {tv.source} {tv.shape}")
+    m.append(f"    var params: List[Tensor]  # {n_p} trainable parameters")
+    m.append("    var grads: List[Tensor]")
+    m.append("    var m: List[Tensor]")
+    m.append("    var v: List[Tensor]")
+    m.append("    var base: List[Tensor]")
+    m.append(f"    var consts: List[Tensor]  # {n_c} non-trainable buffers/constants")
     m.append("    var optim_step_count: Int")
     m.append("    var cache: ForwardCache")
     m.append("")
 
+    m.append("    @staticmethod")
+    m.append("    def _param_shapes() -> List[List[Int]]:")
+    m.append(f"        var s = List[List[Int]](capacity={n_p})")
+    for i, vid in enumerate(ir.params):
+        tv = ir.vals[vid]
+        sh_lit = ", ".join(str(int(d)) for d in tv.shape)
+        m.append(f"        s.append(shp({sh_lit}))  # p{i}: {tv.source}")
+    m.append("        return s^")
+    m.append("")
+
+    m.append("    @staticmethod")
+    m.append("    def _const_shapes() -> List[List[Int]]:")
+    m.append(f"        var s = List[List[Int]](capacity={n_c})")
+    for i, vid in enumerate(ir.consts):
+        tv = ir.vals[vid]
+        sh_lit = ", ".join(str(int(d)) for d in tv.shape)
+        m.append(f"        s.append(shp({sh_lit}))  # c{i}: {tv.source}")
+    m.append("        return s^")
+    m.append("")
+
     # __init__(weights_path)
     m.append("    def __init__(out self, weights_path: String) raises:")
+    m.append(f"        self.params = List[Tensor](capacity={n_p})")
+    m.append(f"        self.grads = List[Tensor](capacity={n_p})")
+    m.append(f"        self.m = List[Tensor](capacity={n_p})")
+    m.append(f"        self.v = List[Tensor](capacity={n_p})")
+    m.append(f"        self.base = List[Tensor](capacity={n_p})")
+    m.append(f"        self.consts = List[Tensor](capacity={n_c})")
     if n_p + n_c > 0:
         m.append("        var f = TensorFile(weights_path)")
-    for i, vid in enumerate(ir.params):
-        sh_lit = ", ".join(str(int(d)) for d in ir.vals[vid].shape)
-        m.append(f"        self.p{i} = f.expect(shp({sh_lit}))")
-        m.append(f"        self.g{i} = Tensor.zeros(shp({sh_lit}))")
-        m.append(f"        self.m{i} = Tensor.zeros(shp({sh_lit}))")
-        m.append(f"        self.v{i} = Tensor.zeros(shp({sh_lit}))")
-        m.append(f"        self.base{i} = self.p{i}.copy()")
-    for i, vid in enumerate(ir.consts):
-        sh_lit = ", ".join(str(int(d)) for d in ir.vals[vid].shape)
-        m.append(f"        self.c{i} = f.expect(shp({sh_lit}))")
+    if n_p > 0:
+        m.append("        var pshapes = TrainableModel._param_shapes()")
+        m.append("        for i in range(len(pshapes)):")
+        m.append("            var p = f.expect(pshapes[i])")
+        m.append("            self.grads.append(Tensor.zeros(pshapes[i]))")
+        m.append("            self.m.append(Tensor.zeros(pshapes[i]))")
+        m.append("            self.v.append(Tensor.zeros(pshapes[i]))")
+        m.append("            self.base.append(p.copy())")
+        m.append("            self.params.append(p^)")
+    if n_c > 0:
+        m.append("        var cshapes = TrainableModel._const_shapes()")
+        m.append("        for i in range(len(cshapes)):")
+        m.append("            self.consts.append(f.expect(cshapes[i]))")
     m.append("        self.optim_step_count = 0")
     m.append("        self.cache = ForwardCache()")
     m.append("")
@@ -1572,69 +1658,100 @@ def _render_trainable_model_mojo(
         m.append("        ptrs: Pointer[Int64, MutUntrackedOrigin],")
         m.append("        numels: Pointer[Int64, MutUntrackedOrigin],")
         m.append("    ) raises:")
-        w_idx = 0
-        for i, vid in enumerate(ir.params):
-            sh_lit = ", ".join(str(int(d)) for d in ir.vals[vid].shape)
-            m.append(f"        self.p{i} = Tensor(shp({sh_lit}))")
-            m.append(f"        if Int(numels[unsafe_offset={w_idx}]) != self.p{i}.numel:")
-            m.append(f'            raise Error("param {i} numel mismatch")')
-            m.append(f"        if self.p{i}.numel > 0:")
-            m.append(f"            var _pa_{w_idx} = Int(ptrs[unsafe_offset={w_idx}])")
-            m.append(f"            if _pa_{w_idx} == 0:")
-            m.append(f'                raise Error("param {i} null pointer")')
-            m.append(f"            unsafe_memcpy(dest=self.p{i}.data, src=FPtr(unsafe_from_address=_pa_{w_idx}), count=self.p{i}.numel)")
-            m.append(f"        self.g{i} = Tensor.zeros(shp({sh_lit}))")
-            m.append(f"        self.m{i} = Tensor.zeros(shp({sh_lit}))")
-            m.append(f"        self.v{i} = Tensor.zeros(shp({sh_lit}))")
-            m.append(f"        self.base{i} = self.p{i}.copy()")
-            w_idx += 1
-        for i, vid in enumerate(ir.consts):
-            sh_lit = ", ".join(str(int(d)) for d in ir.vals[vid].shape)
-            m.append(f"        self.c{i} = Tensor(shp({sh_lit}))")
-            m.append(f"        if Int(numels[unsafe_offset={w_idx}]) != self.c{i}.numel:")
-            m.append(f'            raise Error("const {i} numel mismatch")')
-            m.append(f"        if self.c{i}.numel > 0:")
-            m.append(f"            var _ca_{w_idx} = Int(ptrs[unsafe_offset={w_idx}])")
-            m.append(f"            if _ca_{w_idx} == 0:")
-            m.append(f'                raise Error("const {i} null pointer")')
-            m.append(f"            unsafe_memcpy(dest=self.c{i}.data, src=FPtr(unsafe_from_address=_ca_{w_idx}), count=self.c{i}.numel)")
-            w_idx += 1
+        m.append(f"        self.params = List[Tensor](capacity={n_p})")
+        m.append(f"        self.grads = List[Tensor](capacity={n_p})")
+        m.append(f"        self.m = List[Tensor](capacity={n_p})")
+        m.append(f"        self.v = List[Tensor](capacity={n_p})")
+        m.append(f"        self.base = List[Tensor](capacity={n_p})")
+        m.append(f"        self.consts = List[Tensor](capacity={n_c})")
+        m.append("        var w_idx = 0")
+        if n_p > 0:
+            m.append("        var pshapes = TrainableModel._param_shapes()")
+            m.append("        for i in range(len(pshapes)):")
+            m.append("            var p = Tensor(pshapes[i])")
+            m.append("            if Int(numels[unsafe_offset=w_idx]) != p.numel:")
+            m.append('                raise Error("param numel mismatch")')
+            m.append("            if p.numel > 0:")
+            m.append("                var pa = Int(ptrs[unsafe_offset=w_idx])")
+            m.append("                if pa == 0:")
+            m.append('                    raise Error("param null pointer")')
+            m.append("                unsafe_memcpy(dest=p.data, src=FPtr(unsafe_from_address=pa), count=p.numel)")
+            m.append("            self.grads.append(Tensor.zeros(pshapes[i]))")
+            m.append("            self.m.append(Tensor.zeros(pshapes[i]))")
+            m.append("            self.v.append(Tensor.zeros(pshapes[i]))")
+            m.append("            self.base.append(p.copy())")
+            m.append("            self.params.append(p^)")
+            m.append("            w_idx += 1")
+        if n_c > 0:
+            m.append("        var cshapes = TrainableModel._const_shapes()")
+            m.append("        for i in range(len(cshapes)):")
+            m.append("            var c = Tensor(cshapes[i])")
+            m.append("            if Int(numels[unsafe_offset=w_idx]) != c.numel:")
+            m.append('                raise Error("const numel mismatch")')
+            m.append("            if c.numel > 0:")
+            m.append("                var ca = Int(ptrs[unsafe_offset=w_idx])")
+            m.append("                if ca == 0:")
+            m.append('                    raise Error("const null pointer")')
+            m.append("                unsafe_memcpy(dest=c.data, src=FPtr(unsafe_from_address=ca), count=c.numel)")
+            m.append("            self.consts.append(c^)")
+            m.append("            w_idx += 1")
         m.append("        self.optim_step_count = 0")
         m.append("        self.cache = ForwardCache()")
         m.append("")
 
-    # --- Lifecycle methods
-    m.append("    def zero_grad(mut self):")
-    for i in range(n_p):
-        m.append(f"        zero_tensor(self.g{i})")
-    if n_p == 0:
-        m.append("        pass")
+    # __init__(*, clone_from) for instant zero-disk-IO independent handles
+    m.append("    def __init__(out self, *, clone_from: TrainableModel):")
+    m.append(f"        self.params = List[Tensor](capacity={n_p})")
+    m.append(f"        self.grads = List[Tensor](capacity={n_p})")
+    m.append(f"        self.m = List[Tensor](capacity={n_p})")
+    m.append(f"        self.v = List[Tensor](capacity={n_p})")
+    m.append(f"        self.base = List[Tensor](capacity={n_p})")
+    m.append(f"        self.consts = List[Tensor](capacity={n_c})")
+    m.append("        for i in range(len(clone_from.params)):")
+    m.append("            self.params.append(clone_from.params[i].copy())")
+    m.append("            self.grads.append(Tensor.zeros(clone_from.params[i].shape))")
+    m.append("            self.m.append(Tensor.zeros(clone_from.params[i].shape))")
+    m.append("            self.v.append(Tensor.zeros(clone_from.params[i].shape))")
+    m.append("            self.base.append(clone_from.base[i].copy())")
+    m.append("        for i in range(len(clone_from.consts)):")
+    m.append("            self.consts.append(clone_from.consts[i].copy())")
+    m.append("        self.optim_step_count = 0")
+    m.append("        self.cache = ForwardCache()")
     m.append("")
 
+    # --- Lifecycle methods
+    m.append("    @inline(.never)")
+    m.append("    def zero_grad(mut self):")
+    m.append("        for i in range(len(self.grads)):")
+    m.append("            zero_tensor(self.grads[i])")
+    m.append("")
+
+    m.append("    @inline(.never)")
     m.append("    def reset_optim(mut self):")
-    for i in range(n_p):
-        m.append(f"        zero_tensor(self.m{i})")
-        m.append(f"        zero_tensor(self.v{i})")
+    m.append("        for i in range(len(self.m)):")
+    m.append("            zero_tensor(self.m[i])")
+    m.append("            zero_tensor(self.v[i])")
     m.append("        self.optim_step_count = 0")
     m.append("")
 
+    m.append("    @inline(.never)")
     m.append("    def snapshot_base(mut self):")
-    for i in range(n_p):
-        m.append(f"        copy_into(self.base{i}, self.p{i})")
-    if n_p == 0:
-        m.append("        pass")
+    m.append("        for i in range(len(self.params)):")
+    m.append("            copy_into(self.base[i], self.params[i])")
     m.append("")
 
+    m.append("    @inline(.never)")
     m.append("    def reset_base(mut self):")
-    for i in range(n_p):
-        m.append(f"        copy_into(self.p{i}, self.base{i})")
-        m.append(f"        zero_tensor(self.g{i})")
-        m.append(f"        zero_tensor(self.m{i})")
-        m.append(f"        zero_tensor(self.v{i})")
+    m.append("        for i in range(len(self.params)):")
+    m.append("            copy_into(self.params[i], self.base[i])")
+    m.append("            zero_tensor(self.grads[i])")
+    m.append("            zero_tensor(self.m[i])")
+    m.append("            zero_tensor(self.v[i])")
     m.append("        self.optim_step_count = 0")
     m.append("")
 
     # --- optim_step (ttt_prox -> clip_grad_norm -> AdamW / SGD) -> returns prox_loss
+    m.append("    @inline(.never)")
     m.append("    def optim_step(")
     m.append("        mut self,")
     m.append("        opt_id: Int,")
@@ -1647,50 +1764,52 @@ def _render_trainable_model_mojo(
     m.append("        ttt_prox: Float32,")
     m.append("    ) -> Float32:")
     m.append("        var prox_loss: Float32 = 0.0")
-    if n_p > 0:
-        m.append("        if ttt_prox > 0.0:")
-        for i in range(n_p):
-            m.append(f"            prox_loss += add_ttt_prox_grad(self.p{i}, self.g{i}, self.base{i}, ttt_prox, False)")
-        m.append("        if clip_norm > 0.0:")
-        m.append("            var norm_sq: Float64 = 0.0")
-        for i in range(n_p):
-            m.append(f"            norm_sq += grad_norm_sq_f64(self.g{i})")
-        m.append("            var total_norm = sqrt(norm_sq)")
-        m.append("            var clip_coef = Float64(clip_norm) / (total_norm + 1e-6)")
-        m.append("            if clip_coef < 1.0:")
-        m.append("                var sc = Float32(clip_coef)")
-        for i in range(n_p):
-            m.append(f"                scale_tensor_inplace(self.g{i}, sc)")
-        m.append("        self.optim_step_count += 1")
-        m.append("        var step = self.optim_step_count")
-        m.append("        if opt_id == OPT_ADAMW:")
-        for i in range(n_p):
-            m.append(f"            adamw_step(self.p{i}, self.g{i}, self.m{i}, self.v{i}, step, lr, beta1, beta2, eps, wd)")
-        m.append("        elif opt_id == OPT_SGD:")
-        for i in range(n_p):
-            m.append(f"            sgd_step(self.p{i}, self.g{i}, self.m{i}, lr, beta1, wd, False)")
-        m.append("        elif opt_id == OPT_SGD_NESTEROV:")
-        for i in range(n_p):
-            m.append(f"            sgd_step(self.p{i}, self.g{i}, self.m{i}, lr, beta1, wd, True)")
+    m.append("        var np = len(self.params)")
+    m.append("        if np > 0:")
+    m.append("            if ttt_prox > 0.0:")
+    m.append("                for i in range(np):")
+    m.append("                    prox_loss += add_ttt_prox_grad(self.params[i], self.grads[i], self.base[i], ttt_prox, False)")
+    m.append("            if clip_norm > 0.0:")
+    m.append("                var norm_sq: Float64 = 0.0")
+    m.append("                for i in range(np):")
+    m.append("                    norm_sq += grad_norm_sq_f64(self.grads[i])")
+    m.append("                var total_norm = sqrt(norm_sq)")
+    m.append("                var clip_coef = Float64(clip_norm) / (total_norm + 1e-6)")
+    m.append("                if clip_coef < 1.0:")
+    m.append("                    var sc = Float32(clip_coef)")
+    m.append("                    for i in range(np):")
+    m.append("                        scale_tensor_inplace(self.grads[i], sc)")
+    m.append("            self.optim_step_count += 1")
+    m.append("            var step = self.optim_step_count")
+    m.append("            if opt_id == OPT_ADAMW:")
+    m.append("                for i in range(np):")
+    m.append("                    adamw_step(self.params[i], self.grads[i], self.m[i], self.v[i], step, lr, beta1, beta2, eps, wd)")
+    m.append("            elif opt_id == OPT_SGD:")
+    m.append("                for i in range(np):")
+    m.append("                    sgd_step(self.params[i], self.grads[i], self.m[i], lr, beta1, wd, False)")
+    m.append("            elif opt_id == OPT_SGD_NESTEROV:")
+    m.append("                for i in range(np):")
+    m.append("                    sgd_step(self.params[i], self.grads[i], self.m[i], lr, beta1, wd, True)")
     m.append("        return prox_loss")
     m.append("")
 
     # --- forward_infer (zero cache overhead)
     in_sig = ", ".join(f"x{i}: Tensor" for i in range(len(ir.inputs)))
     in_sig_nw = f"{in_sig}, n_workers: Int = 1" if in_sig else "n_workers: Int = 1"
+    m.append("    @inline(.never)")
     m.append(f"    def forward_infer(self, {in_sig_nw}) -> List[Tensor]:")
     env_inf: dict[int, str] = {}
     for i, vid in enumerate(ir.inputs):
         env_inf[vid] = f"x{i}"
     for i, vid in enumerate(ir.params):
-        env_inf[vid] = f"self.p{i}"
+        env_inf[vid] = f"self.params[{i}]"
     for i, vid in enumerate(ir.consts):
-        env_inf[vid] = f"self.c{i}"
+        env_inf[vid] = f"self.consts[{i}]"
     inf_lines: list[str] = []
     for op in ir.ops:
         vname = f"v{op.out}"
         env_inf[op.out] = vname
-        _emit_forward_op(op, ir, env_inf, f"var {vname} =", False, ln_set, rms_set, sdpa_set, inf_lines)
+        _emit_forward_op(op, ir, env_inf, f"var {vname} =", False, ln_slot, rms_slot, sdpa_slot, inf_lines)
     inf_lines.append("var outs = List[Tensor]()")
     out_counts: dict[int, int] = {}
     for ov in output_vids:
@@ -1706,21 +1825,23 @@ def _render_trainable_model_mojo(
     m.append("")
 
     # --- forward_train (populates minimal ForwardCache)
+    m.append("    @inline(.never)")
     m.append(f"    def forward_train(mut self, {in_sig_nw}) -> List[Tensor]:")
     env_tr: dict[int, str] = {}
     tr_lines: list[str] = []
     for i, vid in enumerate(ir.inputs):
-        if vid in cached_tensor_set:
-            tr_lines.append(f"self.cache.t_{vid} = x{i}.copy()")
-            env_tr[vid] = f"self.cache.t_{vid}"
+        if vid in cached_tensor_slot:
+            cs_i = cached_tensor_slot[vid]
+            tr_lines.append(f"self.cache.tensors[{cs_i}] = x{i}.copy()")
+            env_tr[vid] = f"self.cache.tensors[{cs_i}]"
         else:
             env_tr[vid] = f"x{i}"
-            if vid in cached_shape_set:
-                tr_lines.append(f"self.cache.sh_{vid} = x{i}.shape.copy()")
+            if vid in cached_shape_slot:
+                tr_lines.append(f"self.cache.shapes[{cached_shape_slot[vid]}] = x{i}.shape.copy()")
     for i, vid in enumerate(ir.params):
-        env_tr[vid] = f"self.p{i}"
+        env_tr[vid] = f"self.params[{i}]"
     for i, vid in enumerate(ir.consts):
-        env_tr[vid] = f"self.c{i}"
+        env_tr[vid] = f"self.consts[{i}]"
 
     dyn_by_op: dict[int, list[tuple[str, str]]] = {}
     for oid, key, tmpl in dyn_ints:
@@ -1729,23 +1850,24 @@ def _render_trainable_model_mojo(
     for op in ir.ops:
         if op.op_id in dyn_by_op:
             for key, tmpl in dyn_by_op[op.op_id]:
-                tr_lines.append(f"self.cache.iv_{op.op_id}_{key} = {_resolve_expr(tmpl, env_tr)}")
-        if op.out in cached_tensor_set:
+                tr_lines.append(f"{dyn_int_map[(op.op_id, key)]} = {_resolve_expr(tmpl, env_tr)}")
+        if op.out in cached_tensor_slot:
+            cs_i = cached_tensor_slot[op.out]
             tmp = f"_t{op.out}"
-            _emit_forward_op(op, ir, env_tr, f"var {tmp} =", True, ln_set, rms_set, sdpa_set, tr_lines)
-            tr_lines.append(f"self.cache.t_{op.out} = {tmp}^")
-            env_tr[op.out] = f"self.cache.t_{op.out}"
+            _emit_forward_op(op, ir, env_tr, f"var {tmp} =", True, ln_slot, rms_slot, sdpa_slot, tr_lines)
+            tr_lines.append(f"self.cache.tensors[{cs_i}] = {tmp}^")
+            env_tr[op.out] = f"self.cache.tensors[{cs_i}]"
         else:
             vname = f"v{op.out}"
-            _emit_forward_op(op, ir, env_tr, f"var {vname} =", True, ln_set, rms_set, sdpa_set, tr_lines)
+            _emit_forward_op(op, ir, env_tr, f"var {vname} =", True, ln_slot, rms_slot, sdpa_slot, tr_lines)
             env_tr[op.out] = vname
-            if op.out in cached_shape_set:
-                tr_lines.append(f"self.cache.sh_{op.out} = {vname}.shape.copy()")
+            if op.out in cached_shape_slot:
+                tr_lines.append(f"self.cache.shapes[{cached_shape_slot[op.out]}] = {vname}.shape.copy()")
 
     tr_lines.append("var outs = List[Tensor]()")
     for k, ov in enumerate(output_vids):
-        tr_lines.append(f"self.cache.out_sh_{k} = {env_tr[ov]}.shape.copy()")
-        if ir.vals[ov].kind == "act" and ov not in cached_tensor_set and out_counts[ov] == 1:
+        tr_lines.append(f"self.cache.out_sh[{k}] = {env_tr[ov]}.shape.copy()")
+        if ir.vals[ov].kind == "act" and ov not in cached_tensor_slot and out_counts[ov] == 1:
             tr_lines.append(f"outs.append({env_tr[ov]}^)")
         else:
             tr_lines.append(f"outs.append({env_tr[ov]}.copy())")
@@ -1755,40 +1877,53 @@ def _render_trainable_model_mojo(
     m.append("")
 
     # --- backward(mut self, d_outs: List[Tensor], n_workers: Int = 1)
+    m.append("    @inline(.never)")
     m.append("    def backward(mut self, d_outs: List[Tensor], n_workers: Int = 1):")
     b_lines: list[str] = []
+
+    grad_acts = sorted(vid for vid in need_grad_val if ir.vals[vid].kind == "act")
+    grad_act_slot = {vid: i for i, vid in enumerate(grad_acts)}
 
     def val_expr(vid: int) -> str:
         tv = ir.vals[vid]
         if tv.kind == "param":
-            return f"self.p{tv.slot_idx}"
+            return f"_pp[unsafe_offset={tv.slot_idx}]"
         if tv.kind == "const":
-            return f"self.c{tv.slot_idx}"
-        return f"self.cache.t_{vid}"
+            return f"_cp[unsafe_offset={tv.slot_idx}]"
+        return f"_ct[unsafe_offset={cached_tensor_slot[vid]}]"
 
     def shape_expr(vid: int) -> str:
         tv = ir.vals[vid]
         if tv.kind == "param":
-            return f"self.p{tv.slot_idx}.shape"
+            return f"_pp[unsafe_offset={tv.slot_idx}].shape"
         if tv.kind == "const":
-            return f"self.c{tv.slot_idx}.shape"
-        if vid in cached_tensor_set:
-            return f"self.cache.t_{vid}.shape"
-        return f"self.cache.sh_{vid}"
+            return f"_cp[unsafe_offset={tv.slot_idx}].shape"
+        if vid in cached_tensor_slot:
+            return f"_ct[unsafe_offset={cached_tensor_slot[vid]}].shape"
+        return f"self.cache.shapes[{cached_shape_slot[vid]}]"
 
     def grad_expr(vid: int) -> str:
         tv = ir.vals[vid]
         if tv.kind == "param":
-            return f"self.g{tv.slot_idx}"
-        return f"gv{vid}"
+            return f"_gp[unsafe_offset={tv.slot_idx}]"
+        return f"_gvp[unsafe_offset={grad_act_slot[vid]}]"
 
-    grad_acts = sorted(vid for vid in need_grad_val if ir.vals[vid].kind == "act")
+    if n_p > 0:
+        b_lines.append("var _pp = TPtr(unsafe_from_address=Int(self.params.unsafe_ptr()))")
+        b_lines.append("var _gp = TPtr(unsafe_from_address=Int(self.grads.unsafe_ptr()))")
+    if n_c > 0:
+        b_lines.append("var _cp = TPtr(unsafe_from_address=Int(self.consts.unsafe_ptr()))")
+    if cached_tensors:
+        b_lines.append("var _ct = TPtr(unsafe_from_address=Int(self.cache.tensors.unsafe_ptr()))")
     b_lines.append("var _d0 = Tensor(shp(0))")
     b_lines.append("var _d1 = Tensor(shp(0))")
     b_lines.append("var _d2 = Tensor(shp(0))")
     b_lines.append("var _d3 = Tensor(shp(0))")
+    b_lines.append(f"var _gv = List[Tensor](capacity={len(grad_acts)})")
     for vid in grad_acts:
-        b_lines.append(f"var gv{vid} = Tensor.zeros({shape_expr(vid)})")
+        b_lines.append(f"_gv.append(Tensor.zeros({shape_expr(vid)}))")
+    if grad_acts:
+        b_lines.append("var _gvp = TPtr(unsafe_from_address=Int(_gv.unsafe_ptr()))")
 
     for k, ov in enumerate(output_vids):
         if ov in need_grad_val:
@@ -1878,7 +2013,7 @@ def _render_trainable_model_mojo(
             b_lines.extend(pre)
             we = val_expr(ins[1]) if a["has_affine"] else val_expr(ins[0])
             b_lines.append(
-                f"layer_norm_bwd({val_expr(ins[0])}, self.cache.ln_mean_{op_id}, self.cache.ln_rstd_{op_id}, "
+                f"layer_norm_bwd({val_expr(ins[0])}, self.cache.ln_mean[{ln_slot[op_id]}], self.cache.ln_rstd[{ln_slot[op_id]}], "
                 f"{we}, {blit(a['has_affine'])}, {dy}, {gargs[0]}, {gargs[1]}, {gargs[2]}, "
                 f"{blit(nd_x)}, {blit(nd_w)}, {blit(nd_b)})"
             )
@@ -1891,7 +2026,7 @@ def _render_trainable_model_mojo(
             b_lines.extend(pre)
             we = val_expr(ins[1]) if a["has_weight"] else val_expr(ins[0])
             b_lines.append(
-                f"rms_norm_bwd({val_expr(ins[0])}, self.cache.rms_r_{op_id}, {we}, {blit(a['has_weight'])}, "
+                f"rms_norm_bwd({val_expr(ins[0])}, self.cache.rms_r[{rms_slot[op_id]}], {we}, {blit(a['has_weight'])}, "
                 f"{dy}, {gargs[0]}, {gargs[1]}, {blit(nd_x)}, {blit(nd_w)})"
             )
             b_lines.extend(post)
@@ -1913,7 +2048,7 @@ def _render_trainable_model_mojo(
             b_lines.extend(pre)
             msh = shape_expr(ins[3]) if nd_m else "List[Int]()"
             b_lines.append(
-                f"sdpa_bwd({val_expr(ins[0])}, {val_expr(ins[1])}, {val_expr(ins[2])}, self.cache.sdpa_p_{op_id}, "
+                f"sdpa_bwd({val_expr(ins[0])}, {val_expr(ins[1])}, {val_expr(ins[2])}, self.cache.sdpa_p[{sdpa_slot[op_id]}], "
                 f"{dy}, {flit(a['scale'])}, {blit(a['has_mask'])}, {msh}, "
                 f"{gargs[0]}, {gargs[1]}, {gargs[2]}, {gargs[3]}, "
                 f"{blit(nd_q)}, {blit(nd_k)}, {blit(nd_v)}, {blit(nd_m)}, n_workers)"
@@ -1979,6 +2114,14 @@ def _render_trainable_model_mojo(
             )
             b_lines.append(f"add_into({grad_expr(ins[0])}, _vb_{op_id})")
             b_lines.append(f"_ = _vb_{op_id}^")
+        elif k in ("amax_dims", "amin_dims"):
+            fn = "amax_bwd" if k == "amax_dims" else "amin_bwd"
+            d_lit = "shp(" + ", ".join(str(d) for d in a["dims"]) + ")"
+            b_lines.append(
+                f"var _exb_{op_id} = {fn}({val_expr(ins[0])}, {val_expr(op.out)}, {dy}, {d_lit}, {blit(a['keepdim'])}, {blit(a.get('first_only', False))})"
+            )
+            b_lines.append(f"add_into({grad_expr(ins[0])}, _exb_{op_id})")
+            b_lines.append(f"_ = _exb_{op_id}^")
         elif k == "reshape":
             b_lines.append(f"add_into({grad_expr(ins[0])}, {dy})")
         elif k == "permute":
@@ -2002,7 +2145,8 @@ def _render_trainable_model_mojo(
             b_lines.append(f"var _boff_{op_id} = 0")
             for idx_t, iv in enumerate(ins):
                 sh_e = shape_expr(iv)
-                b_lines.append(f"var _bsz_{op_id}_{idx_t} = {sh_e}[{d} if {d} >= 0 else {d} + len({sh_e})]")
+                d_idx = str(d) if d >= 0 else f"len({sh_e}) + ({d})"
+                b_lines.append(f"var _bsz_{op_id}_{idx_t} = {sh_e}[{d_idx}]")
                 if ir.vals[iv].requires_grad:
                     b_lines.append(f"var _cb_{op_id}_{idx_t} = slice_dim({dy}, {d}, _boff_{op_id}, _boff_{op_id} + _bsz_{op_id}_{idx_t}, 1)")
                     b_lines.append(f"add_into({grad_expr(iv)}, _cb_{op_id}_{idx_t})")
@@ -2032,8 +2176,7 @@ def _render_trainable_model_mojo(
             if ir.vals[ins[0]].requires_grad:
                 b_lines.append(f"embedding_bwd_into({grad_expr(ins[0])}, {val_expr(ins[1])}, {dy})")
 
-    for vid in grad_acts:
-        b_lines.append(f"_ = gv{vid}^")
+    b_lines.append("_ = _gv^")
     b_lines.append("_ = _d0^")
     b_lines.append("_ = _d1^")
     b_lines.append("_ = _d2^")
@@ -2050,40 +2193,6 @@ def _render_c_api_train_mojo(ir: _TrainIRBuilder, output_vids: list[int]) -> str
     n_p = len(ir.params)
     n_c = len(ir.consts)
     n_w = n_p + n_c
-
-    # Weight create checks (params + consts)
-    w_create_checks = []
-    idx_w = 0
-    for vid in ir.params + ir.consts:
-        numel = int(ir.vals[vid].tensor.numel())
-        w_create_checks.append(f"        if Int(numels[unsafe_offset={idx_w}]) != {numel}:")
-        w_create_checks.append("            return -3")
-        if numel > 0:
-            w_create_checks.append(f"        if Int(ptrs[unsafe_offset={idx_w}]) == 0:")
-            w_create_checks.append("            return -1")
-        idx_w += 1
-
-    # Parameter set / get / grads snippets
-    p_checks = []
-    p_set = []
-    p_get = []
-    g_checks = []
-    g_get = []
-    for i in range(n_p):
-        p_checks.append(f"    if Int(numels[unsafe_offset={i}]) != mptr[].p{i}.numel:")
-        p_checks.append("        return -3")
-        p_checks.append(f"    if mptr[].p{i}.numel > 0 and Int(ptrs[unsafe_offset={i}]) == 0:")
-        p_checks.append("        return -1")
-        p_set.append(f"    if mptr[].p{i}.numel > 0:")
-        p_set.append(f"        unsafe_memcpy(dest=mptr[].p{i}.data, src=FPtr(unsafe_from_address=Int(ptrs[unsafe_offset={i}])), count=mptr[].p{i}.numel)")
-        p_get.append(f"    if mptr[].p{i}.numel > 0:")
-        p_get.append(f"        unsafe_memcpy(dest=FPtr(unsafe_from_address=Int(ptrs[unsafe_offset={i}])), src=mptr[].p{i}.data, count=mptr[].p{i}.numel)")
-        g_checks.append(f"    if Int(numels[unsafe_offset={i}]) != mptr[].g{i}.numel:")
-        g_checks.append("        return -3")
-        g_checks.append(f"    if mptr[].g{i}.numel > 0 and Int(ptrs[unsafe_offset={i}]) == 0:")
-        g_checks.append("        return -1")
-        g_get.append(f"    if mptr[].g{i}.numel > 0:")
-        g_get.append(f"        unsafe_memcpy(dest=FPtr(unsafe_from_address=Int(ptrs[unsafe_offset={i}])), src=mptr[].g{i}.data, count=mptr[].g{i}.numel)")
 
     def _build_inputs_snippet(indent: str = "    ") -> tuple[list[str], list[str]]:
         build_l: list[str] = []
@@ -2119,13 +2228,15 @@ def _render_c_api_train_mojo(ir: _TrainIRBuilder, output_vids: list[int]) -> str
     fwd_args_nw = f"{fwd_args}, n_workers" if fwd_args else "n_workers"
 
     # Backward custom d_outs construction
-    bwd_custom_lines = ["    var d_outs = List[Tensor]()"]
-    for k in range(n_out):
-        bwd_custom_lines.append(f"    var da_{k} = Int(dptrs[unsafe_offset={k}])")
-        bwd_custom_lines.append(f"    if da_{k} != 0:")
-        bwd_custom_lines.append(f"        d_outs.append(Tensor.view_external(da_{k}, mptr[].cache.out_sh_{k}))")
-        bwd_custom_lines.append("    else:")
-        bwd_custom_lines.append("        d_outs.append(Tensor(shp(0)))")
+    bwd_custom_lines = [
+        "    var d_outs = List[Tensor](capacity=MT_N_OUTPUTS)",
+        "    for k in range(MT_N_OUTPUTS):",
+        "        var da = Int(dptrs[unsafe_offset=k])",
+        "        if da != 0:",
+        "            d_outs.append(Tensor.view_external(da, mptr[].cache.out_sh[k]))",
+        "        else:",
+        "            d_outs.append(Tensor(shp(0)))",
+    ]
 
     # TTT mini-batch input metadata & zero-copy slicing along dim 0
     ttt_meta = []
@@ -2166,49 +2277,105 @@ def _render_c_api_train_mojo(ir: _TrainIRBuilder, output_vids: list[int]) -> str
     ttt_fwd_args = ", ".join(f"xb{i}" for i in range(n_in))
     ttt_fwd_args_nw = f"{ttt_fwd_args}, n_workers" if ttt_fwd_args else "n_workers"
 
+    # Multi-epoch training gather buffers (zero-copy when seed < 0; single-alloc gather when seed >= 0)
+    ep_alloc = []
+    ep_batch = []
+    ep_gbuf_drop = []
+    for i in range(n_in):
+        ep_alloc.append(
+            f"    var gbuf_x{i} = Tensor(shp(bs_cfg * row_stride_{i})) if (do_shuffle and slice_dim0_{i} and row_stride_{i} > 0) else Tensor(shp(0))"
+        )
+        ep_batch.append(f"            var bsh_{i} = sh_{i}.copy()")
+        ep_batch.append(f"            var baddr_{i} = addr_{i}")
+        ep_batch.append(f"            if slice_dim0_{i}:")
+        ep_batch.append(f"                bsh_{i}[0] = bs")
+        ep_batch.append(f"                if do_shuffle:")
+        ep_batch.append(f"                    if row_stride_{i} > 0:")
+        ep_batch.append(f"                        for r_i in range(bs):")
+        ep_batch.append(f"                            var src_row = perm[b0 + r_i]")
+        ep_batch.append(f"                            unsafe_memcpy(")
+        ep_batch.append(f"                                dest=gbuf_x{i}.data.unsafe_offset(r_i * row_stride_{i}),")
+        ep_batch.append(f"                                src=FPtr(unsafe_from_address=addr_{i} + src_row * row_stride_{i} * 4),")
+        ep_batch.append(f"                                count=row_stride_{i},")
+        ep_batch.append(f"                            )")
+        ep_batch.append(f"                    baddr_{i} = Int(gbuf_x{i}.data)")
+        ep_batch.append(f"                else:")
+        ep_batch.append(f"                    baddr_{i} = addr_{i} + b0 * row_stride_{i} * 4")
+        ep_batch.append(f"            var xb{i} = Tensor.view_external(baddr_{i}, bsh_{i})")
+        ep_gbuf_drop.append(f"    _ = gbuf_x{i}^")
+
     create_from_ptrs_body = (
-        f'''        var ptrs = I64Ptr(unsafe_from_address=weight_ptrs_addr)
+        '''        var ptrs = I64Ptr(unsafe_from_address=weight_ptrs_addr)
         var numels = I64Ptr(unsafe_from_address=weight_numels_addr)
-{chr(10).join(w_create_checks)}
         var model = TrainableModel(ptrs=ptrs, numels=numels)'''
         if n_w > 0
         else '''        var model = TrainableModel("")'''
     )
 
     set_weights_body = (
-        f'''    if weight_ptrs_addr == 0 or weight_numels_addr == 0:
+        '''    if weight_ptrs_addr == 0 or weight_numels_addr == 0:
         return -1
     var mptr = ModelPtr(unsafe_from_address=handle)
     var ptrs = I64Ptr(unsafe_from_address=weight_ptrs_addr)
     var numels = I64Ptr(unsafe_from_address=weight_numels_addr)
-{chr(10).join(p_checks)}
-{chr(10).join(p_set)}
+    for i in range(MT_N_PARAMS):
+        if Int(numels[unsafe_offset=i]) != mptr[].params[i].numel:
+            return -3
+        if mptr[].params[i].numel > 0 and Int(ptrs[unsafe_offset=i]) == 0:
+            return -1
+    for i in range(MT_N_PARAMS):
+        if mptr[].params[i].numel > 0:
+            unsafe_memcpy(
+                dest=mptr[].params[i].data,
+                src=FPtr(unsafe_from_address=Int(ptrs[unsafe_offset=i])),
+                count=mptr[].params[i].numel,
+            )
     return 0'''
         if n_p > 0
         else "    return 0"
     )
 
     get_weights_body = (
-        f'''    if weight_ptrs_addr == 0 or weight_numels_addr == 0:
+        '''    if weight_ptrs_addr == 0 or weight_numels_addr == 0:
         return -1
     var mptr = ModelPtr(unsafe_from_address=handle)
     var ptrs = I64Ptr(unsafe_from_address=weight_ptrs_addr)
     var numels = I64Ptr(unsafe_from_address=weight_numels_addr)
-{chr(10).join(p_checks)}
-{chr(10).join(p_get)}
+    for i in range(MT_N_PARAMS):
+        if Int(numels[unsafe_offset=i]) != mptr[].params[i].numel:
+            return -3
+        if mptr[].params[i].numel > 0 and Int(ptrs[unsafe_offset=i]) == 0:
+            return -1
+    for i in range(MT_N_PARAMS):
+        if mptr[].params[i].numel > 0:
+            unsafe_memcpy(
+                dest=FPtr(unsafe_from_address=Int(ptrs[unsafe_offset=i])),
+                src=mptr[].params[i].data,
+                count=mptr[].params[i].numel,
+            )
     return 0'''
         if n_p > 0
         else "    return 0"
     )
 
     get_grads_body = (
-        f'''    if grad_ptrs_addr == 0 or grad_numels_addr == 0:
+        '''    if grad_ptrs_addr == 0 or grad_numels_addr == 0:
         return -1
     var mptr = ModelPtr(unsafe_from_address=handle)
     var ptrs = I64Ptr(unsafe_from_address=grad_ptrs_addr)
     var numels = I64Ptr(unsafe_from_address=grad_numels_addr)
-{chr(10).join(g_checks)}
-{chr(10).join(g_get)}
+    for i in range(MT_N_PARAMS):
+        if Int(numels[unsafe_offset=i]) != mptr[].grads[i].numel:
+            return -3
+        if mptr[].grads[i].numel > 0 and Int(ptrs[unsafe_offset=i]) == 0:
+            return -1
+    for i in range(MT_N_PARAMS):
+        if mptr[].grads[i].numel > 0:
+            unsafe_memcpy(
+                dest=FPtr(unsafe_from_address=Int(ptrs[unsafe_offset=i])),
+                src=mptr[].grads[i].data,
+                count=mptr[].grads[i].numel,
+            )
     return 0'''
         if n_p > 0
         else "    return 0"
@@ -2227,8 +2394,13 @@ def _render_c_api_train_mojo(ir: _TrainIRBuilder, output_vids: list[int]) -> str
 from std.memory import unsafe_memcpy
 from std.memory.alloc import unsafe_alloc
 from tensor import Tensor, FPtr, shp
-from train.losses import compute_loss_and_grad_into, LOSS_CROSS_ENTROPY
-from train.optim import OPT_ADAMW
+from train.losses import (
+    compute_loss_and_grad_into,
+    compute_loss_and_grad_weighted_into,
+    LOSS_CROSS_ENTROPY,
+    LOSS_TRADING_V3,
+)
+from train.optim import OPT_ADAMW, cosine_lr, shuffle_indices
 from model import TrainableModel
 
 comptime U8Ptr = Pointer[UInt8, MutUntrackedOrigin]
@@ -2309,6 +2481,19 @@ def mt_destroy(handle: Int) abi("C") -> Int32:
     var ptr = ModelPtr(unsafe_from_address=handle)
     _ = ptr.unsafe_take_pointee()
     ptr.unsafe_free()
+    return 0
+
+
+@export("mt_clone")
+def mt_clone(handle: Int, handle_out_addr: Int) abi("C") -> Int32:
+    if handle == 0 or handle_out_addr == 0:
+        return -1
+    var src = ModelPtr(unsafe_from_address=handle)
+    var cloned = TrainableModel(clone_from=src[])
+    var ptr = unsafe_alloc[TrainableModel](1)
+    ptr.unsafe_write(cloned^)
+    var hout = I64Ptr(unsafe_from_address=handle_out_addr)
+    hout[unsafe_offset=0] = Int64(Int(ptr))
     return 0
 
 
@@ -2511,6 +2696,19 @@ def _target_shape_for_loss(pred_shape: List[Int], loss_id: Int) -> List[Int]:
         for i in range(len(pred_shape) - 1):
             s.append(pred_shape[i])
         return s^
+    if loss_id == LOSS_TRADING_V3 and len(pred_shape) >= 2:
+        var s = pred_shape.copy()
+        s[len(s) - 1] = 6
+        return s^
+    return pred_shape.copy()
+
+
+def _mask_shape_for_loss(pred_shape: List[Int], loss_id: Int) -> List[Int]:
+    if (loss_id == LOSS_CROSS_ENTROPY or loss_id == LOSS_TRADING_V3) and len(pred_shape) >= 1:
+        var s = List[Int]()
+        for i in range(len(pred_shape) - 1):
+            s.append(pred_shape[i])
+        return s^
     return pred_shape.copy()
 
 
@@ -2544,9 +2742,10 @@ def mt_train_step(
     var outs = mptr[].forward_train({fwd_args_nw})
 {chr(10).join(in_drop)}
     var tshape = _target_shape_for_loss(outs[0].shape, loss_id)
+    var mshape = _mask_shape_for_loss(outs[0].shape, loss_id)
     var tgt = Tensor.view_external(target_ptr_addr, tshape)
     var msk = (
-        Tensor.view_external(mask_ptr_addr, tshape)
+        Tensor.view_external(mask_ptr_addr, mshape)
         if has_mask != 0
         else Tensor(shp(0))
     )
@@ -2613,14 +2812,18 @@ def mt_ttt_adapt(
             var outs = mptr[].forward_train({ttt_fwd_args_nw})
 {chr(10).join(ttt_drop)}
             var tshape = _target_shape_for_loss(outs[0].shape, loss_id)
+            var mshape = _mask_shape_for_loss(outs[0].shape, loss_id)
             var t_elems_per_row = 1
             for d in range(1, len(tshape)):
                 t_elems_per_row *= tshape[d]
+            var m_elems_per_row = 1
+            for d in range(1, len(mshape)):
+                m_elems_per_row *= mshape[d]
             var tgt_b = Tensor.view_external(
                 target_ptr_addr + b0 * t_elems_per_row * 4, tshape
             )
             var msk_b = (
-                Tensor.view_external(mask_ptr_addr + b0 * t_elems_per_row * 4, tshape)
+                Tensor.view_external(mask_ptr_addr + b0 * m_elems_per_row * 4, mshape)
                 if has_mask != 0
                 else Tensor(shp(0))
             )
@@ -2647,6 +2850,174 @@ def mt_ttt_adapt(
     if out_loss_ptr_addr != 0:
         FPtr(unsafe_from_address=out_loss_ptr_addr)[unsafe_offset=0] = Float32(last_epoch_loss)
     return 0
+
+
+@export("mt_train_epochs")
+def mt_train_epochs(
+    handle: Int,
+    in_ptrs_addr: Int,
+    in_ranks_addr: Int,
+    in_shapes_addr: Int,
+    target_ptr_addr: Int,
+    mask_ptr_addr: Int,
+    has_mask: Int,
+    row_weights_ptr_addr: Int,
+    has_row_weights: Int,
+    n_rows: Int,
+    batch_size: Int,
+    n_epochs: Int,
+    loss_id: Int,
+    loss_beta: Float32,
+    opt_id: Int,
+    lr_init: Float32,
+    lr_min: Float32,
+    beta1: Float32,
+    beta2: Float32,
+    eps: Float32,
+    wd: Float32,
+    clip_norm: Float32,
+    ttt_prox: Float32,
+    seed: Int64,
+    n_workers: Int,
+    out_losses_per_epoch_ptr_addr: Int,
+) abi("C") -> Int32:
+    if (
+        handle == 0
+        or target_ptr_addr == 0
+        or (has_mask != 0 and mask_ptr_addr == 0)
+        or (has_row_weights != 0 and row_weights_ptr_addr == 0)
+        or n_rows <= 0
+        or n_epochs <= 0
+    ):
+        return -1
+    var mptr = ModelPtr(unsafe_from_address=handle)
+{chr(10).join(ttt_meta)}
+    var bs_cfg = batch_size if (batch_size > 0 and batch_size < n_rows) else n_rows
+    var steps_per_epoch = (n_rows + bs_cfg - 1) // bs_cfg
+    var total_steps = n_epochs * steps_per_epoch
+    var do_shuffle = seed >= 0
+    var perm = List[Int]()
+    var rng_state = UInt64(seed) if do_shuffle else UInt64(0)
+    if do_shuffle:
+        perm.reserve(n_rows)
+        for i in range(n_rows):
+            perm.append(i)
+{chr(10).join(ep_alloc)}
+    var gbuf_tgt = Tensor(shp(0))
+    var gbuf_msk = Tensor(shp(0))
+    var gbuf_rw = Tensor(shp(bs_cfg)) if (do_shuffle and has_row_weights != 0) else Tensor(shp(0))
+    var global_step = 0
+
+    for ep in range(n_epochs):
+        if do_shuffle:
+            shuffle_indices(perm, rng_state)
+        var ep_loss: Float64 = 0.0
+        var n_batches = 0
+        var b0 = 0
+        while b0 < n_rows:
+            var bs = min(bs_cfg, n_rows - b0)
+{chr(10).join(ep_batch)}
+            mptr[].zero_grad()
+            var outs = mptr[].forward_train({ttt_fwd_args_nw})
+{chr(10).join(ttt_drop)}
+            var tshape = _target_shape_for_loss(outs[0].shape, loss_id)
+            var mshape = _mask_shape_for_loss(outs[0].shape, loss_id)
+            var t_elems_per_row = 1
+            for d in range(1, len(tshape)):
+                t_elems_per_row *= tshape[d]
+            var m_elems_per_row = 1
+            for d in range(1, len(mshape)):
+                m_elems_per_row *= mshape[d]
+
+            var tgt_addr = target_ptr_addr + b0 * t_elems_per_row * 4
+            var msk_addr = mask_ptr_addr + b0 * m_elems_per_row * 4
+            var rw_addr = row_weights_ptr_addr + b0 * 4
+            if do_shuffle:
+                if t_elems_per_row > 0:
+                    var need_t = bs_cfg * t_elems_per_row
+                    if gbuf_tgt.numel < need_t:
+                        gbuf_tgt = Tensor(shp(need_t))
+                    for r_i in range(bs):
+                        var src_row = perm[b0 + r_i]
+                        unsafe_memcpy(
+                            dest=gbuf_tgt.data.unsafe_offset(r_i * t_elems_per_row),
+                            src=FPtr(unsafe_from_address=target_ptr_addr + src_row * t_elems_per_row * 4),
+                            count=t_elems_per_row,
+                        )
+                tgt_addr = Int(gbuf_tgt.data)
+                if has_mask != 0:
+                    if m_elems_per_row > 0:
+                        var need_m = bs_cfg * m_elems_per_row
+                        if gbuf_msk.numel < need_m:
+                            gbuf_msk = Tensor(shp(need_m))
+                        for r_i in range(bs):
+                            var src_row = perm[b0 + r_i]
+                            unsafe_memcpy(
+                                dest=gbuf_msk.data.unsafe_offset(r_i * m_elems_per_row),
+                                src=FPtr(unsafe_from_address=mask_ptr_addr + src_row * m_elems_per_row * 4),
+                                count=m_elems_per_row,
+                            )
+                    msk_addr = Int(gbuf_msk.data)
+                if has_row_weights != 0:
+                    var rwp_src = FPtr(unsafe_from_address=row_weights_ptr_addr)
+                    for r_i in range(bs):
+                        gbuf_rw.data[unsafe_offset=r_i] = rwp_src[unsafe_offset=perm[b0 + r_i]]
+                    rw_addr = Int(gbuf_rw.data)
+
+            var tgt_b = Tensor.view_external(tgt_addr, tshape)
+            var msk_b = (
+                Tensor.view_external(msk_addr, mshape)
+                if has_mask != 0
+                else Tensor(shp(0))
+            )
+            var rw_b = (
+                Tensor.view_external(rw_addr, shp(bs))
+                if has_row_weights != 0
+                else Tensor(shp(0))
+            )
+            var d_out0 = Tensor(outs[0].shape)
+            var data_loss = compute_loss_and_grad_weighted_into(
+                outs[0],
+                tgt_b,
+                msk_b,
+                has_mask != 0,
+                rw_b,
+                has_row_weights != 0,
+                loss_id,
+                loss_beta,
+                d_out0,
+            )
+            var d_outs = List[Tensor]()
+            d_outs.append(d_out0^)
+            for _ in range(1, MT_N_OUTPUTS):
+                d_outs.append(Tensor(shp(0)))
+            _ = outs^
+            _ = tgt_b^
+            _ = msk_b^
+            _ = rw_b^
+            mptr[].backward(d_outs, n_workers)
+            _ = d_outs^
+            var step_lr = cosine_lr(global_step, total_steps, lr_init, lr_min)
+            var prox_loss: Float32 = 0.0
+            if opt_id >= 0:
+                prox_loss = mptr[].optim_step(
+                    opt_id, step_lr, beta1, beta2, eps, wd, clip_norm, ttt_prox
+                )
+            global_step += 1
+            ep_loss += Float64(data_loss + prox_loss)
+            n_batches += 1
+            b0 += bs
+        if out_losses_per_epoch_ptr_addr != 0:
+            FPtr(unsafe_from_address=out_losses_per_epoch_ptr_addr)[unsafe_offset=ep] = Float32(
+                ep_loss / Float64(max(n_batches, 1))
+            )
+
+{chr(10).join(ep_gbuf_drop)}
+    _ = gbuf_tgt^
+    _ = gbuf_msk^
+    _ = gbuf_rw^
+    _ = perm^
+    return 0
 '''
 
 
@@ -2657,6 +3028,7 @@ def export_trainable(
     name: str = "model",
     dynamic_shapes=None,
     strict: bool = False,
+    target_cpu: str | None = None,
 ) -> ExportResult:
     """Export a PyTorch model to a self-contained AOT-compiled trainable Mojo project."""
     out_dir = Path(out_dir)
@@ -2768,6 +3140,7 @@ def export_trainable(
         "model": type(model).__name__,
         "trainable": True,
         "emit_shared_lib": True,
+        "target_cpu": target_cpu,
         "inputs": input_specs,
         "outputs": output_specs,
         "aten_ops": dict(sorted(ir.used_aten.items())),
@@ -2807,6 +3180,27 @@ def _resolve_opt_id(optimizer: str | int, nesterov: bool = False) -> int:
     return OPT_IDS[key]
 
 
+def splitmix64_shuffle_indices(n_rows: int, epochs: int, seed: int) -> list[list[int]]:
+    """Return the exact per-epoch index permutations generated by Mojo's SplitMix64 Fisher-Yates."""
+    mask64 = 0xFFFFFFFFFFFFFFFF
+    state = int(seed) & mask64
+    perm = list(range(n_rows))
+    out: list[list[int]] = []
+    for _ in range(epochs):
+        i = n_rows - 1
+        while i > 0:
+            state = (state + 0x9E3779B97F4A7C15) & mask64
+            z = state
+            z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & mask64
+            z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & mask64
+            r = z ^ (z >> 31)
+            j = r % (i + 1)
+            perm[i], perm[j] = perm[j], perm[i]
+            i -= 1
+        out.append(list(perm))
+    return out
+
+
 class TrainableMojoModel:
     """In-process zero-copy C-ABI wrapper around a compiled trainable mojo-torch shared library."""
 
@@ -2816,12 +3210,16 @@ class TrainableMojoModel:
         manifest: dict,
         weights_path: str | Path | None = None,
         weights: Sequence | dict | None = None,
+        *,
+        _lib: ctypes.CDLL | None = None,
+        _handle: int = 0,
     ):
         self.lib_path = Path(lib_path).resolve()
         self.manifest = manifest
         self._handle: int = 0
-        self._lib = ctypes.CDLL(str(self.lib_path))
-        self._bind_symbols()
+        self._lib = _lib if _lib is not None else ctypes.CDLL(str(self.lib_path))
+        if _lib is None:
+            self._bind_symbols()
 
         abi = int(self._lib.mt_abi_version())
         if abi != _MT_ABI_VERSION:
@@ -2858,6 +3256,10 @@ class TrainableMojoModel:
         self._c_out_shapes = (ctypes.c_int64 * max(self._n_outputs * _MT_MAX_RANK, 1))()
         self._c_loss = ctypes.c_float(0.0)
 
+        if _handle:
+            self._handle = int(_handle)
+            return
+
         handle_out = ctypes.c_int64(0)
         if weights is not None:
             arrs = self._prepare_arrays(weights, self._weight_specs, allow_partial=False)
@@ -2890,6 +3292,50 @@ class TrainableMojoModel:
                 raise RuntimeError(f"mt_create failed with code {rc} (weights_path={weights_path!r})")
         self._handle = int(handle_out.value)
 
+    @classmethod
+    def from_dir(
+        cls,
+        out_dir: str | Path,
+        name: str | None = None,
+        *,
+        weights_path: str | Path | None = None,
+        weights: Sequence | dict | None = None,
+    ) -> "TrainableMojoModel":
+        """Load a pre-compiled trainable shared library from an exported directory (worker-safe)."""
+        from .runtime import shared_lib_filename
+
+        d = Path(out_dir).resolve()
+        manifest = json.loads((d / "manifest.json").read_text())
+        lib_name = name if name is not None else manifest["name"]
+        lp = d / shared_lib_filename(lib_name)
+        wp = weights_path if weights_path is not None else (d / "weights.bin")
+        return cls(lp, manifest, weights_path=wp, weights=weights)
+
+    def clone_handle(
+        self,
+        *,
+        weights: Sequence | dict | None = None,
+        weights_path: str | Path | None = None,
+    ) -> "TrainableMojoModel":
+        """Create an independent handle sharing the loaded `.so` with zero shared mutable state.
+
+        When `weights` and `weights_path` are omitted, clones current parameters, base snapshots,
+        and constant buffers directly in native memory via `mt_clone` with zero disk I/O and fresh
+        optimizer/grad/cache state (ideal for parallel walk-forward & hyperparameter sweeps).
+        """
+        self._ensure_open()
+        if weights is not None or weights_path is not None:
+            return TrainableMojoModel(
+                self.lib_path, self.manifest, weights_path=weights_path, weights=weights, _lib=self._lib
+            )
+        handle_out = ctypes.c_int64(0)
+        rc = int(self._lib.mt_clone(self._handle, ctypes.addressof(handle_out)))
+        if rc != 0:
+            raise RuntimeError(f"mt_clone failed with error code {rc}")
+        return TrainableMojoModel(
+            self.lib_path, self.manifest, _lib=self._lib, _handle=int(handle_out.value)
+        )
+
     def _bind_symbols(self) -> None:
         i64, i32, f32 = ctypes.c_int64, ctypes.c_int32, ctypes.c_float
         lib = self._lib
@@ -2903,6 +3349,8 @@ class TrainableMojoModel:
         lib.mt_create_from_ptrs.restype = i32
         lib.mt_destroy.argtypes = [i64]
         lib.mt_destroy.restype = i32
+        lib.mt_clone.argtypes = [i64, i64]
+        lib.mt_clone.restype = i32
         lib.mt_set_weights.argtypes = [i64, i64, i64, i64]
         lib.mt_set_weights.restype = i32
         lib.mt_get_weights.argtypes = [i64, i64, i64, i64]
@@ -2935,6 +3383,12 @@ class TrainableMojoModel:
             i64, f32, f32, f32, f32, f32, i64, i64,
         ]
         lib.mt_ttt_adapt.restype = i32
+        lib.mt_train_epochs.argtypes = [
+            i64, i64, i64, i64, i64, i64, i64, i64, i64, i64,
+            i64, i64, i64, f32, i64, f32, f32, f32, f32, f32,
+            f32, f32, f32, i64, i64, i64,
+        ]
+        lib.mt_train_epochs.restype = i32
 
     def _ensure_open(self) -> None:
         if not self._handle:
@@ -3128,6 +3582,34 @@ class TrainableMojoModel:
             optimizer=-1, lr=0.0, wd=0.0, clip_norm=0.0, ttt_prox=0.0, n_workers=n_workers,
         )
 
+    def _prepare_target_and_mask(self, target, mask, loss_id: int) -> tuple[np.ndarray, np.ndarray | None]:
+        if loss_id == LOSS_IDS["trading_v3"]:
+            if isinstance(target, (tuple, list)) and len(target) == 2:
+                y_ret = _to_np(target[0])
+                y_sl = _to_np(target[1])
+                tgt_arr = np.ascontiguousarray(np.concatenate([y_ret, y_sl], axis=-1), dtype=np.float32)
+            else:
+                tgt_arr = _to_np(target)
+            if mask is None:
+                return tgt_arr, None
+            msk_raw = _to_np(mask)
+            exp_mshape = tgt_arr.shape[:-1]
+            if msk_raw.ndim == tgt_arr.ndim and msk_raw.shape[-1] == 1:
+                msk_raw = msk_raw[..., 0]
+            if msk_raw.shape != exp_mshape:
+                msk_raw = np.ascontiguousarray(np.broadcast_to(msk_raw, exp_mshape), dtype=np.float32)
+            else:
+                msk_raw = np.ascontiguousarray(msk_raw, dtype=np.float32)
+            return tgt_arr, msk_raw
+
+        tgt_arr = _to_np(target)
+        if mask is None:
+            return tgt_arr, None
+        msk_raw = _to_np(mask)
+        if msk_raw.shape != tgt_arr.shape:
+            msk_raw = np.ascontiguousarray(np.broadcast_to(msk_raw, tgt_arr.shape), dtype=np.float32)
+        return tgt_arr, msk_raw
+
     def train_step(
         self,
         inputs,
@@ -3150,17 +3632,10 @@ class TrainableMojoModel:
         self._ensure_open()
         in_tuple = self._norm_inputs(inputs)
         in_arrs, c_in_shapes = self._pack_inputs(in_tuple)
-        tgt_arr = _to_np(target)
-        has_mask = mask is not None
-        if has_mask:
-            msk_raw = _to_np(mask)
-            if msk_raw.shape != tgt_arr.shape:
-                msk_raw = np.ascontiguousarray(np.broadcast_to(msk_raw, tgt_arr.shape), dtype=np.float32)
-            msk_arr = msk_raw
-        else:
-            msk_arr = None
-
         loss_id = _resolve_loss_id(loss)
+        tgt_arr, msk_arr = self._prepare_target_and_mask(target, mask, loss_id)
+        has_mask = msk_arr is not None
+
         opt_id = _resolve_opt_id(optimizer, nesterov=nesterov)
         if opt_id in (OPT_IDS["sgd"], OPT_IDS["sgd_nesterov"]):
             b1 = float(momentum) if momentum is not None else (float(beta1) if beta1 is not None else 0.0)
@@ -3217,18 +3692,11 @@ class TrainableMojoModel:
             self.reset_optim()
         in_tuple = self._norm_inputs(inputs)
         in_arrs, c_in_shapes = self._pack_inputs(in_tuple)
-        tgt_arr = _to_np(target)
-        n_rows = int(in_arrs[0].shape[0]) if in_arrs and in_arrs[0].ndim > 0 else int(tgt_arr.shape[0])
-        has_mask = mask is not None
-        if has_mask:
-            msk_raw = _to_np(mask)
-            if msk_raw.shape != tgt_arr.shape:
-                msk_raw = np.ascontiguousarray(np.broadcast_to(msk_raw, tgt_arr.shape), dtype=np.float32)
-            msk_arr = msk_raw
-        else:
-            msk_arr = None
-
         loss_id = _resolve_loss_id(loss)
+        tgt_arr, msk_arr = self._prepare_target_and_mask(target, mask, loss_id)
+        n_rows = int(in_arrs[0].shape[0]) if in_arrs and in_arrs[0].ndim > 0 else int(tgt_arr.shape[0])
+        has_mask = msk_arr is not None
+
         rc = int(
             self._lib.mt_ttt_adapt(
                 self._handle,
@@ -3255,6 +3723,109 @@ class TrainableMojoModel:
         if rc != 0:
             raise RuntimeError(f"mt_ttt_adapt failed with error code {rc}")
         return float(self._c_loss.value)
+
+    def train_epochs(
+        self,
+        inputs,
+        target,
+        *,
+        mask=None,
+        row_weights=None,
+        batch_size: int = 64,
+        epochs: int = 10,
+        loss: str | int = "smooth_l1",
+        loss_beta: float = 0.5,
+        optimizer: str | int = "adamw",
+        lr: float = 1e-3,
+        lr_min: float = -1.0,
+        beta1: float | None = None,
+        beta2: float = 0.999,
+        eps: float = 1e-8,
+        weight_decay: float = 1e-2,
+        wd: float | None = None,
+        clip_norm: float = 1.0,
+        ttt_prox: float = 0.0,
+        momentum: float | None = None,
+        nesterov: bool = False,
+        seed: int = 42,
+        reset_optim: bool = False,
+        n_workers: int = 1,
+    ) -> np.ndarray:
+        """Run an entire multi-epoch mini-batch training loop inside ONE native Mojo C-ABI call.
+
+        Returns a float32 NumPy array of shape `(epochs,)` containing the per-epoch mean loss.
+        - `seed >= 0`: deterministic per-epoch Fisher-Yates shuffle (SplitMix64).
+        - `seed < 0`: sequential zero-copy mini-batch iteration.
+        - `lr_min >= 0`: cosine annealing LR across all optimizer steps (matches PyTorch CosineAnnealingLR).
+        - `row_weights`: optional 1D float32 sample-weight vector of length `n_rows`.
+        """
+        self._ensure_open()
+        n_epochs = int(epochs)
+        if n_epochs <= 0:
+            raise ValueError(f"epochs must be positive, got {epochs}")
+        if reset_optim:
+            self.reset_optim()
+
+        in_tuple = self._norm_inputs(inputs)
+        in_arrs, c_in_shapes = self._pack_inputs(in_tuple)
+        loss_id = _resolve_loss_id(loss)
+        tgt_arr, msk_arr = self._prepare_target_and_mask(target, mask, loss_id)
+        n_rows = int(in_arrs[0].shape[0]) if in_arrs and in_arrs[0].ndim > 0 else int(tgt_arr.shape[0])
+        if n_rows <= 0:
+            raise ValueError(f"dataset must have positive n_rows, got {n_rows}")
+
+        has_mask = msk_arr is not None
+        if row_weights is not None:
+            rw_arr = _to_np(row_weights).reshape(-1)
+            if rw_arr.size != n_rows:
+                raise ValueError(f"row_weights length {rw_arr.size} != n_rows {n_rows}")
+            has_rw = True
+        else:
+            rw_arr = None
+            has_rw = False
+
+        opt_id = _resolve_opt_id(optimizer, nesterov=nesterov)
+        if opt_id in (OPT_IDS["sgd"], OPT_IDS["sgd_nesterov"]):
+            b1 = float(momentum) if momentum is not None else (float(beta1) if beta1 is not None else 0.0)
+        else:
+            b1 = float(beta1) if beta1 is not None else 0.9
+        eff_wd = float(wd) if wd is not None else float(weight_decay)
+
+        out_losses = np.empty((n_epochs,), dtype=np.float32)
+        rc = int(
+            self._lib.mt_train_epochs(
+                self._handle,
+                ctypes.addressof(self._c_in_ptrs) if self._n_inputs else 0,
+                ctypes.addressof(self._c_in_ranks) if self._n_inputs else 0,
+                ctypes.addressof(c_in_shapes) if self._n_inputs else 0,
+                int(tgt_arr.ctypes.data),
+                int(msk_arr.ctypes.data) if msk_arr is not None else 0,
+                1 if has_mask else 0,
+                int(rw_arr.ctypes.data) if rw_arr is not None else 0,
+                1 if has_rw else 0,
+                n_rows,
+                int(batch_size),
+                n_epochs,
+                loss_id,
+                float(loss_beta),
+                opt_id,
+                float(lr),
+                float(lr_min),
+                b1,
+                float(beta2),
+                float(eps),
+                eff_wd,
+                float(clip_norm),
+                float(ttt_prox),
+                int(seed),
+                int(n_workers),
+                int(out_losses.ctypes.data),
+            )
+        )
+        _ = (in_arrs, c_in_shapes, tgt_arr, msk_arr, rw_arr)
+        if rc != 0:
+            raise RuntimeError(f"mt_train_epochs failed with error code {rc}")
+        return out_losses
 
     def get_weights(self, as_dict: bool = False) -> list[np.ndarray] | dict[str, np.ndarray]:
         self._ensure_open()

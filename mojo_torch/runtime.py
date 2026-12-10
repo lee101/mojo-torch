@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import re
 import shutil
@@ -166,12 +167,16 @@ class SharedLibModel:
         manifest: dict,
         weights_path: str | Path | None = None,
         weights: Sequence | dict | None = None,
+        *,
+        _lib: ctypes.CDLL | None = None,
+        _handle: int = 0,
     ):
         self.lib_path = Path(lib_path).resolve()
         self.manifest = manifest
         self._handle: int = 0
-        self._lib = ctypes.CDLL(str(self.lib_path))
-        self._bind_symbols()
+        self._lib = _lib if _lib is not None else ctypes.CDLL(str(self.lib_path))
+        if _lib is None:
+            self._bind_symbols()
 
         abi = int(self._lib.mt_abi_version())
         if abi != _MT_ABI_VERSION:
@@ -203,6 +208,10 @@ class SharedLibModel:
         self._c_out_caps = (ctypes.c_int64 * max(self._n_outputs, 1))()
         self._c_out_ranks = (ctypes.c_int64 * max(self._n_outputs, 1))()
         self._c_out_shapes = (ctypes.c_int64 * max(self._n_outputs * _MT_MAX_RANK, 1))()
+
+        if _handle:
+            self._handle = int(_handle)
+            return
 
         handle_out = ctypes.c_int64(0)
         if weights is not None:
@@ -239,6 +248,43 @@ class SharedLibModel:
                 raise RuntimeError(f"mt_create failed with error code {rc} (weights_path={weights_path!r})")
         self._handle = int(handle_out.value)
 
+    @classmethod
+    def from_dir(
+        cls,
+        out_dir: str | Path,
+        name: str | None = None,
+        *,
+        weights_path: str | Path | None = None,
+        weights: Sequence | dict | None = None,
+    ) -> "SharedLibModel":
+        """Load a pre-compiled inference shared library from an exported directory."""
+        d = Path(out_dir).resolve()
+        manifest = json.loads((d / "manifest.json").read_text())
+        lib_name = name if name is not None else manifest["name"]
+        lp = d / shared_lib_filename(lib_name)
+        wp = weights_path if weights_path is not None else (d / "weights.bin")
+        return cls(lp, manifest, weights_path=wp, weights=weights)
+
+    def clone_handle(
+        self,
+        *,
+        weights: Sequence | dict | None = None,
+        weights_path: str | Path | None = None,
+    ) -> "SharedLibModel":
+        """Create an independent handle sharing the loaded `.so` with zero shared mutable state."""
+        self._ensure_open()
+        if weights is not None or weights_path is not None:
+            return SharedLibModel(
+                self.lib_path, self.manifest, weights_path=weights_path, weights=weights, _lib=self._lib
+            )
+        handle_out = ctypes.c_int64(0)
+        rc = int(self._lib.mt_clone(self._handle, ctypes.addressof(handle_out)))
+        if rc != 0:
+            raise RuntimeError(f"mt_clone failed with error code {rc}")
+        return SharedLibModel(
+            self.lib_path, self.manifest, _lib=self._lib, _handle=int(handle_out.value)
+        )
+
     def _bind_symbols(self) -> None:
         i64 = ctypes.c_int64
         i32 = ctypes.c_int32
@@ -253,6 +299,10 @@ class SharedLibModel:
 
         self._lib.mt_destroy.argtypes = [i64]
         self._lib.mt_destroy.restype = i32
+
+        if hasattr(self._lib, "mt_clone"):
+            self._lib.mt_clone.argtypes = [i64, i64]
+            self._lib.mt_clone.restype = i32
 
         self._lib.mt_set_weights.argtypes = [i64, i64, i64, i64]
         self._lib.mt_set_weights.restype = i32

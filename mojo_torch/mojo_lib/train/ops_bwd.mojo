@@ -956,17 +956,18 @@ def softmax_bwd(y: Tensor, dy: Tensor, dim: Int) -> Tensor:
             var yp = y.data.unsafe_offset(o * n)
             var dyp = dy.data.unsafe_offset(o * n)
             var dxp = dx.data.unsafe_offset(o * n)
-            var dv = SIMD[F32, SW](0.0)
+            var dv = SIMD[DType.float64, SW](0.0)
             var k = 0
             while k + SW <= n:
-                dv = dyp.unsafe_load[width=SW](k).fma(
-                    yp.unsafe_load[width=SW](k), dv
+                dv = dyp.unsafe_load[width=SW](k).cast[DType.float64]().fma(
+                    yp.unsafe_load[width=SW](k).cast[DType.float64](), dv
                 )
                 k += SW
-            var dot = dv.reduce_add()
+            var dot64 = dv.reduce_add()
             while k < n:
-                dot += dyp[unsafe_offset=k] * yp[unsafe_offset=k]
+                dot64 += Float64(dyp[unsafe_offset=k]) * Float64(yp[unsafe_offset=k])
                 k += 1
+            var dot = Float32(dot64)
             var dotv = SIMD[F32, SW](dot)
             k = 0
             while k + SW <= n:
@@ -1136,7 +1137,7 @@ def sdpa_train_into(
                     row[unsafe_offset=j] = val
                     if val > m:
                         m = val
-            if m == Float32.MIN:
+            if m <= Float32.MIN * Float32(0.5):
                 for j in range(S):
                     row[unsafe_offset=j] = 0.0
             else:
@@ -1267,17 +1268,18 @@ def sdpa_bwd(
         for i in range(L):
             var prow = p_bi.unsafe_offset(i * S)
             var drow = ds.data.unsafe_offset(i * S)
-            var dv_acc = SIMD[F32, SW](0.0)
+            var dv_acc = SIMD[DType.float64, SW](0.0)
             var j = 0
             while j + SW <= S:
-                dv_acc = drow.unsafe_load[width=SW](j).fma(
-                    prow.unsafe_load[width=SW](j), dv_acc
+                dv_acc = drow.unsafe_load[width=SW](j).cast[DType.float64]().fma(
+                    prow.unsafe_load[width=SW](j).cast[DType.float64](), dv_acc
                 )
                 j += SW
-            var dot = dv_acc.reduce_add()
+            var dot64 = dv_acc.reduce_add()
             while j < S:
-                dot += drow[unsafe_offset=j] * prow[unsafe_offset=j]
+                dot64 += Float64(drow[unsafe_offset=j]) * Float64(prow[unsafe_offset=j])
                 j += 1
+            var dot = Float32(dot64)
             var dotv = SIMD[F32, SW](dot)
             j = 0
             while j + SW <= S:
@@ -2249,6 +2251,111 @@ def var_dims_bwd(
             k -= 1
     _ = mu^
     return dx^
+
+
+def _extrema_bwd(
+    x: Tensor,
+    y: Tensor,
+    dy: Tensor,
+    dims: List[Int],
+    keepdim: Bool,
+    first_only: Bool,
+) -> Tensor:
+    """Exact backward for amax/amin/max.dim/min.dim over arbitrary dims."""
+    var r = x.rank()
+    if r == 0:
+        return dy.copy()
+    var dx = Tensor.zeros(x.shape)
+    if x.numel <= 0 or y.numel <= 0:
+        return dx^
+    var is_red = List[Bool](length=r, fill=False)
+    if len(dims) == 0:
+        for i in range(r):
+            is_red[i] = True
+    else:
+        for d in dims:
+            is_red[norm_dim(d, r)] = True
+    var keep_shape = List[Int]()
+    for i in range(r):
+        keep_shape.append(1 if is_red[i] else x.shape[i])
+    var kst = contiguous_strides(keep_shape)
+    var st = List[Int](length=r, fill=0)
+    for i in range(r):
+        if not is_red[i]:
+            st[i] = kst[i]
+
+    if first_only:
+        var seen = List[Bool](length=y.numel, fill=False)
+        var idx = List[Int](length=r, fill=0)
+        var dst = 0
+        for o in range(x.numel):
+            if not seen[dst] and x.data[unsafe_offset=o] == y.data[unsafe_offset=dst]:
+                dx.data[unsafe_offset=o] = dy.data[unsafe_offset=dst]
+                seen[dst] = True
+            var k = r - 1
+            while k >= 0:
+                idx[k] += 1
+                dst += st[k]
+                if idx[k] < x.shape[k]:
+                    break
+                dst -= st[k] * x.shape[k]
+                idx[k] = 0
+                k -= 1
+        return dx^
+
+    var counts = List[Int](length=y.numel, fill=0)
+    var idx = List[Int](length=r, fill=0)
+    var dst = 0
+    for o in range(x.numel):
+        if x.data[unsafe_offset=o] == y.data[unsafe_offset=dst]:
+            counts[dst] += 1
+        var k = r - 1
+        while k >= 0:
+            idx[k] += 1
+            dst += st[k]
+            if idx[k] < x.shape[k]:
+                break
+            dst -= st[k] * x.shape[k]
+            idx[k] = 0
+            k -= 1
+
+    idx = List[Int](length=r, fill=0)
+    dst = 0
+    for o in range(x.numel):
+        if x.data[unsafe_offset=o] == y.data[unsafe_offset=dst] and counts[dst] > 0:
+            dx.data[unsafe_offset=o] = dy.data[unsafe_offset=dst] / Float32(counts[dst])
+        var k = r - 1
+        while k >= 0:
+            idx[k] += 1
+            dst += st[k]
+            if idx[k] < x.shape[k]:
+                break
+            dst -= st[k] * x.shape[k]
+            idx[k] = 0
+            k -= 1
+    return dx^
+
+
+def amax_bwd(
+    x: Tensor,
+    y: Tensor,
+    dy: Tensor,
+    dims: List[Int],
+    keepdim: Bool,
+    first_only: Bool = False,
+) -> Tensor:
+    return _extrema_bwd(x, y, dy, dims, keepdim, first_only)
+
+
+def amin_bwd(
+    x: Tensor,
+    y: Tensor,
+    dy: Tensor,
+    dims: List[Int],
+    keepdim: Bool,
+    first_only: Bool = False,
+) -> Tensor:
+    return _extrema_bwd(x, y, dy, dims, keepdim, first_only)
 
 
 # ================================================================ shape bwd
